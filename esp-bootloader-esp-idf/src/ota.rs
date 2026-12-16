@@ -14,26 +14,47 @@
 //! verified, the OTA Data partition is updated to specify that this image
 //! should be used for the next boot.
 //!
-//! Note: The prebuilt bootloaders provided by `espflash` _might not_ include
-//! OTA support. In that case you need to build the bootloader yourself.
+//! The general procedure to change the active slot:
+//! - Read the partition table with [`crate::partitions::read_partition_table`].
+//! - Find the `data`/`ota` partition.
+//! - Initialize [`Ota`].
+//! - Read the current slot and change the current slot.
 //!
-//! The general procedure to change the active slot
-//! - read the partition table [crate::partitions::read_partition_table]
-//! - find the Data/Ota partition
-//! - initialize [Ota]
-//! - read the current slot, change the current slot
+//! ## Application Rollback
+//!
+//! Application rollback is separate from selecting the next OTA slot. It
+//! requires a second-stage bootloader built from source with
+//! `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`. ESP-IDF leaves this option
+//! disabled. The prebuilt bootloaders that `espflash` flashes follow that
+//! default. Without this option, an image left in [`OtaImageState::New`] stays
+//! selected and starts again after a crash.
+//!
+//! When the option is enabled, the bootloader and the application coordinate
+//! through [`OtaImageState`]:
+//!
+//! - The application sets [`OtaImageState::New`] when activating the image.
+//! - On the first boot, the bootloader changes the state to [`OtaImageState::PendingVerify`] and
+//!   starts the image.
+//! - The application must set [`OtaImageState::Valid`] if the image operates correctly, or
+//!   [`OtaImageState::Invalid`] if it does not.
+//! - If the state is still [`OtaImageState::PendingVerify`] on the next boot, the bootloader
+//!   changes it to [`OtaImageState::Aborted`] and starts the previous working image.
+//!
+//! The bootloader does not select a slot in [`OtaImageState::Invalid`] or
+//! [`OtaImageState::Aborted`]. Only OTA slots participate in rollback.
 //!
 //! For more details see <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/ota.html>
 use crate::partitions::{
     AppPartitionSubType,
+    AutoFlashRegion,
     DataPartitionSubType,
     Error,
-    FlashRegion,
     PartitionType,
 };
 
 const SLOT0_DATA_OFFSET: u32 = 0x0000;
 const SLOT1_DATA_OFFSET: u32 = 0x1000;
+const SLOT_SIZE: u32 = 0x1000;
 
 const UNINITIALIZED_SEQUENCE: u32 = 0xffffffff;
 
@@ -41,16 +62,16 @@ const UNINITIALIZED_SEQUENCE: u32 = 0xffffffff;
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash, strum::FromRepr)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum OtaDataSlot {
-    /// If there is a `firmware` app-partition it's used. Otherwise OTA-0
+    /// If there is a `firmware` app-partition it's used. Otherwise OTA-0.
     None,
-    /// OTA-0
+    /// OTA-0.
     Slot0,
-    /// OTA-1
+    /// OTA-1.
     Slot1,
 }
 
 impl OtaDataSlot {
-    /// The next logical OTA-data slot
+    /// The next logical OTA-data slot.
     fn next(&self) -> OtaDataSlot {
         match self {
             OtaDataSlot::None => OtaDataSlot::Slot0,
@@ -68,39 +89,54 @@ impl OtaDataSlot {
     }
 }
 
-/// OTA image states for checking operability of the app.
+/// Image states stored in the OTA data partition.
+///
+/// The bootloader changes [`Self::New`] and [`Self::PendingVerify`] only when
+/// it is built with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`. See [Application
+/// Rollback](crate::ota#application-rollback).
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, Hash, strum::FromRepr)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum OtaImageState {
-    /// Monitor the first boot. The bootloader will change this to
-    /// `PendingVerify` if auto-rollback is enabled.
+    /// New image, waiting for its first boot under application rollback.
     ///
-    /// You want to set this state after activating a newly installed update.
+    /// The application sets this state when activating an image. With
+    /// `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, the bootloader changes the
+    /// state to [`Self::PendingVerify`] on the first boot. Without this option,
+    /// the bootloader leaves the state unchanged and starts the image on every
+    /// boot.
     New           = 0x0,
 
-    /// Bootloader changes [OtaImageState::New] to
-    /// [OtaImageState::PendingVerify] to indicate the app should confirm the
-    /// image as working.
+    /// Image started once, waiting for the application to confirm it.
+    ///
+    /// With `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, the bootloader sets this
+    /// state from [`Self::New`] before the first start. The application must
+    /// set [`Self::Valid`] or [`Self::Invalid`] before the next reset. If the
+    /// state is still [`Self::PendingVerify`] on the next boot, the bootloader
+    /// changes it to [`Self::Aborted`] and does not start the image.
     PendingVerify = 0x1,
 
-    /// Set by the firmware once it's found to be working. The bootloader will
-    /// consider this Slot as working and continue to use it.
+    /// Image confirmed as working by the application.
+    ///
+    /// The bootloader keeps this slot selected.
     Valid         = 0x2,
 
-    /// Set by the firmware once it's found to be non-working.
+    /// Image marked as non-functional by the application.
     ///
-    /// The bootloader will consider this Slot as non-working and not try to
-    /// boot it further.
+    /// The bootloader does not select this slot.
     Invalid       = 0x3,
 
-    /// The bootloader will change the state to [OtaImageState::Aborted] if the
-    /// application didn't change [OtaImageState::PendingVerify]
-    /// to either [OtaImageState::Valid] or [OtaImageState::Invalid].
+    /// Image that failed to confirm operability before reset.
+    ///
+    /// With `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, the bootloader changes
+    /// [`Self::PendingVerify`] to this state when an unconfirmed image reboots.
+    /// The bootloader does not select this slot.
     Aborted       = 0x4,
 
-    /// Undefined. The bootloader won't make any assumptions about the working
-    /// state of this slot.
+    /// Slot with no operability information.
+    ///
+    /// The bootloader selects this slot without rollback checks.
     #[default]
     Undefined     = 0xFFFFFFFF,
 }
@@ -130,7 +166,7 @@ struct OtaSelectEntry {
 }
 
 impl OtaSelectEntry {
-    fn read<'a, 'd>(region: &mut FlashRegion<'a, 'd>, offset: u32) -> Result<Self, Error> {
+    fn read<'a, 'd>(region: &mut AutoFlashRegion<'a, 'd>, offset: u32) -> Result<Self, Error> {
         fn is_valid(buffer: &[u8]) -> bool {
             let ota_seq = u32::from_le_bytes(unwrap!(buffer[0..4].try_into()));
             let ota_state = u32::from_le_bytes(unwrap!(buffer[24..28].try_into()));
@@ -163,31 +199,42 @@ impl OtaSelectEntry {
 
     fn write<'a, 'd>(
         &mut self,
-        region: &mut FlashRegion<'a, 'd>,
+        region: &mut AutoFlashRegion<'a, 'd>,
         offset: u32,
     ) -> Result<(), Error> {
         let bytes: &mut [u8; 32] = unwrap!(
             unsafe { core::slice::from_raw_parts_mut(self as *mut _ as *mut u8, 0x20) }.try_into()
         );
-        region.write(offset, bytes)?;
-
-        Ok(())
+        write_slot(region, offset, bytes)
     }
 }
 
-/// This is used to manipulate the OTA-data partition.
+/// Erases the OTA-data slot at `offset` and programs `bytes` into it.
 ///
-/// If you are looking for a more high-level way to do this, see [crate::ota_updater::OtaUpdater]
+/// Programming can only clear bits, so the slot has to be erased explicitly
+/// before it is rewritten.
+fn write_slot(
+    region: &mut AutoFlashRegion<'_, '_>,
+    offset: u32,
+    bytes: &[u8; 32],
+) -> Result<(), Error> {
+    region.erase(offset, offset + SLOT_SIZE)?;
+    region.write(offset, bytes)
+}
+
+/// Reads and updates the OTA-data partition.
+///
+/// For a higher-level API, see [crate::ota_updater::OtaUpdater].
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Ota<'a, 'd> {
-    flash: FlashRegion<'a, 'd>,
+    flash: AutoFlashRegion<'a, 'd>,
     ota_partition_count: usize,
 }
 
 impl<'a, 'd> Ota<'a, 'd> {
-    /// Create a [Ota] instance from the given [FlashRegion] and the count of OTA app partitions
-    /// (not including "firmware" and "test" partitions)
+    /// Creates a new [Ota] instance from the given [AutoFlashRegion] and the count of OTA app
+    /// partitions (not including "firmware", "test" and TEE partitions).
     ///
     /// # Errors
     /// A [Error::InvalidPartition] if the given flash region
@@ -195,7 +242,7 @@ impl<'a, 'd> Ota<'a, 'd> {
     ///
     /// [Error::InvalidArgument] if the `ota_partition_count` exceeds the maximum or if it's 0.
     pub fn new(
-        flash: FlashRegion<'a, 'd>,
+        flash: AutoFlashRegion<'a, 'd>,
         ota_partition_count: usize,
     ) -> Result<Ota<'a, 'd>, Error> {
         if ota_partition_count == 0 || ota_partition_count > 16 {
@@ -203,7 +250,7 @@ impl<'a, 'd> Ota<'a, 'd> {
         }
 
         if flash.capacity() != 0x2000
-            || flash.partition_type != PartitionType::Data(DataPartitionSubType::Ota)
+            || flash.partition_type() != PartitionType::Data(DataPartitionSubType::Ota)
         {
             return Err(Error::InvalidPartition {
                 expected_size: 0x2000,
@@ -261,18 +308,19 @@ impl<'a, 'd> Ota<'a, 'd> {
     ///
     /// # Errors
     ///
-    /// [Error::InvalidArgument] if [AppPartitionSubType::Test] is given or if the OTA app partition
-    /// number exceeds the value given to the constructor.
+    /// [Error::InvalidArgument] if `app` is neither [AppPartitionSubType::Factory] nor an OTA app
+    /// partition, or if the OTA app partition number exceeds the value given to the constructor.
     pub fn set_current_app_partition(&mut self, app: AppPartitionSubType) -> Result<(), Error> {
         if app == AppPartitionSubType::Factory {
-            self.flash.write(SLOT0_DATA_OFFSET, &[0xffu8; 0x20])?;
-            self.flash.write(SLOT1_DATA_OFFSET, &[0xffu8; 0x20])?;
+            write_slot(&mut self.flash, SLOT0_DATA_OFFSET, &[0xffu8; 0x20])?;
+            write_slot(&mut self.flash, SLOT1_DATA_OFFSET, &[0xffu8; 0x20])?;
             return Ok(());
         }
 
-        if app == AppPartitionSubType::Test {
+        if !app.is_ota() {
             // cannot switch to the test partition - it's a partition
-            // which special built bootloaders will boot depending on the state of a pin
+            // which special built bootloaders will boot depending on the state of a pin.
+            // TEE app slots are selected through the TEE OTA data partition instead.
             return Err(Error::InvalidArgument);
         }
 
@@ -349,10 +397,11 @@ impl<'a, 'd> Ota<'a, 'd> {
         Ok(slot)
     }
 
-    /// Set the [OtaImageState] of the currently selected slot.
+    /// Sets the [`OtaImageState`] of the currently selected slot.
     ///
     /// # Errors
-    /// A [Error::InvalidState] if no partition is currently selected.
+    ///
+    /// [`Error::InvalidState`] if no partition is currently selected.
     pub fn set_current_ota_state(&mut self, state: OtaImageState) -> Result<(), Error> {
         if let (UNINITIALIZED_SEQUENCE, UNINITIALIZED_SEQUENCE) = self.get_slot_seq()? {
             Err(Error::InvalidState)
@@ -365,10 +414,11 @@ impl<'a, 'd> Ota<'a, 'd> {
         }
     }
 
-    /// Get the [OtaImageState] of the currently selected slot.
+    /// Returns the [`OtaImageState`] of the currently selected slot.
     ///
     /// # Errors
-    /// A [Error::InvalidState] if no partition is currently selected.
+    ///
+    /// [`Error::InvalidState`] if no partition is currently selected.
     pub fn current_ota_state(&mut self) -> Result<OtaImageState, Error> {
         if let (UNINITIALIZED_SEQUENCE, UNINITIALIZED_SEQUENCE) = self.get_slot_seq()? {
             Err(Error::InvalidState)
@@ -423,8 +473,8 @@ mod tests {
     fn ota_region<'a>(
         flash: &'a mut FlashStorage<'static>,
         binary: [u8; 32],
-    ) -> FlashRegion<'a, 'static> {
-        PartitionEntry { binary }.as_flash_region(flash)
+    ) -> AutoFlashRegion<'a, 'static> {
+        PartitionEntry { binary }.as_auto_flash_region(flash)
     }
 
     fn init_ota_flash(flash: &mut FlashStorage<'static>) {
@@ -662,6 +712,11 @@ mod tests {
             sut.set_current_app_partition(AppPartitionSubType::Test),
             Err(crate::partitions::Error::InvalidArgument)
         );
+
+        assert_eq!(
+            sut.set_current_app_partition(AppPartitionSubType::Tee0),
+            Err(crate::partitions::Error::InvalidArgument)
+        );
     }
 
     #[test]
@@ -749,10 +804,10 @@ mod tests {
         flash.write(0x0000, &slot).unwrap();
 
         let mut region = ota_region(&mut flash, PARTITION_RAW);
-        assert!(matches!(
+        assert_matches!(
             OtaSelectEntry::read(&mut region, SLOT0_DATA_OFFSET),
             Err(crate::partitions::Error::Invalid)
-        ));
+        );
     }
 
     #[test]
@@ -769,10 +824,10 @@ mod tests {
         flash.write(0x0000, &slot).unwrap();
 
         let mut region = ota_region(&mut flash, PARTITION_RAW);
-        assert!(matches!(
+        assert_matches!(
             OtaSelectEntry::read(&mut region, SLOT0_DATA_OFFSET),
             Err(crate::partitions::Error::Invalid)
-        ));
+        );
     }
 
     #[test]
@@ -785,10 +840,10 @@ mod tests {
         flash.write(0x0000, &slot).unwrap();
 
         let mut region = ota_region(&mut flash, PARTITION_RAW);
-        assert!(matches!(
+        assert_matches!(
             OtaSelectEntry::read(&mut region, SLOT0_DATA_OFFSET),
             Err(crate::partitions::Error::Invalid)
-        ));
+        );
     }
 
     #[test]

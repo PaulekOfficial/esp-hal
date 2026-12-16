@@ -42,8 +42,10 @@ use crate::{
         clock_tree::{
             Bounds,
             ClockTreeNodeType,
+            EarlyInit,
             Expression,
             RejectExpression,
+            RootSource,
             SourceFrequencySignature,
             ValidationContext,
             ValuesExpression,
@@ -58,6 +60,7 @@ use crate::{
 #[derive(Debug, Clone, Deserialize)]
 pub struct Source {
     /// The unique name of the clock tree item.
+    #[serde(default)]
     pub name: String,
 
     #[serde(default)]
@@ -65,6 +68,17 @@ pub struct Source {
 
     #[serde(default)]
     wake_locking: bool,
+
+    /// Generate `<node>_early_init` and `request_<node>_early`, which configure and start the node
+    /// before `main`, without the lock, logging, or a panic path. They need `ClockTree::unlocked`,
+    /// and call `configure_<node>_early_impl` and `enable_<node>_early_impl`, which the HAL
+    /// provides. With `early_init = "<cfg>"`, the functions exist only under that cfg.
+    ///
+    /// A derived source's `from` must have the same `early_init`, or be always on without an
+    /// enable. Not supported with `always_on`, `wake_locking`, `reject`, or `adjustable`. Not
+    /// supported on a configurable source without `values`, or on a source in a clock group.
+    #[serde(default)]
+    early_init: EarlyInit,
 
     /// Optional `#[cfg(...)]` expression. The node is omitted when the condition is false.
     #[serde(default)]
@@ -81,7 +95,22 @@ pub struct Source {
     #[serde(default)]
     values: Option<ValuesExpression>,
 
+    /// The range (`min..=max`) that the frequency of a fixed source can be adjusted to at
+    /// runtime, e.g. after it has been measured.
+    #[serde(default)]
+    adjustable: Option<ValuesExpression>,
+
     output: OutputExpression,
+}
+
+impl Source {
+    pub(crate) fn set_wake_locking(&mut self, wake_locking: bool) {
+        self.wake_locking = wake_locking;
+    }
+
+    pub(crate) fn set_always_on(&mut self, always_on: bool) {
+        self.always_on = always_on;
+    }
 }
 
 impl ClockTreeNodeType for Source {
@@ -95,7 +124,15 @@ impl ClockTreeNodeType for Source {
             variables.insert("VALUE", values.bounds());
         }
 
-        self.output.0.bounds_in_tree(&variables, instance, tree)
+        let bounds = self.output.0.bounds_in_tree(&variables, instance, tree);
+        match self.adjustable_range() {
+            Some((min, max)) => bounds.union(Bounds::new(min as u64, max as u64)),
+            None => bounds,
+        }
+    }
+
+    fn adjustable_range(&self) -> Option<(u32, u32)> {
+        self.adjustable.as_ref().and_then(|range| range.as_range())
     }
 
     fn always_on(&self) -> bool {
@@ -106,15 +143,54 @@ impl ClockTreeNodeType for Source {
         self.wake_locking
     }
 
+    fn early_init(&self) -> EarlyInit {
+        self.early_init.clone()
+    }
+
+    fn has_early_request(&self) -> bool {
+        true
+    }
+
+    fn early_init_functions(
+        &self,
+        instance: &ClockTreeNodeInstance,
+        tree: &ProcessedClockData,
+    ) -> Result<TokenStream> {
+        self.early_init_impl(instance, tree, quote! {})
+    }
+
+    fn root_source(
+        &self,
+        _instance: &ClockTreeNodeInstance,
+        _tree: &ProcessedClockData,
+    ) -> RootSource {
+        RootSource::Itself
+    }
+
     fn rustc_cfg(&self) -> Option<&str> {
         self.cfg.as_deref()
     }
 
     fn validate_source_data(
         &self,
-        _instance: &ClockTreeNodeInstance,
+        instance: &ClockTreeNodeInstance,
         _ctx: &ValidationContext<'_>,
     ) -> Result<()> {
+        if let Some(range) = self.adjustable.as_ref() {
+            anyhow::ensure!(
+                range.as_range().is_some(),
+                "`adjustable` must be a single range (`min..=max`)"
+            );
+            anyhow::ensure!(
+                !self.is_configurable(),
+                "`adjustable` is only supported on fixed sources"
+            );
+            anyhow::ensure!(
+                instance.properties.receiver.is_none(),
+                "`adjustable` is not supported on clock group nodes"
+            );
+        }
+
         Ok(())
     }
 
@@ -193,6 +269,64 @@ impl ClockTreeNodeType for Source {
 }
 
 impl Source {
+    /// Generates `<node>_early_init` and `request_<node>_early`. `sources` starts the node's
+    /// source. No other node is configured yet, so the functions refresh no downstream frequency.
+    fn early_init_impl(
+        &self,
+        instance: &ClockTreeNodeInstance,
+        tree: &ProcessedClockData,
+        sources: TokenStream,
+    ) -> Result<TokenStream> {
+        let name = instance.name_str();
+        anyhow::ensure!(
+            self.reject.is_none() && self.adjustable.is_none(),
+            "Clock node `{name}`: `early_init` is not supported with `reject` or `adjustable`"
+        );
+        anyhow::ensure!(
+            instance.properties.receiver.is_none(),
+            "Clock node `{name}`: `early_init` is not supported on clock group sources"
+        );
+        anyhow::ensure!(
+            self.values.is_some() || !self.is_configurable(),
+            "Clock node `{name}`: `early_init` needs `values` on a configurable source"
+        );
+
+        let request = instance.early_request_function(sources);
+        let configure = if self.is_configurable() {
+            let ty_name = instance.config_type_name();
+            let fn_name = instance.suffix_function("early_init");
+            let config_field = instance.properties.indexed_config_accessor();
+            let hal_impl = instance.early_configure_impl_name();
+            let frequency = self.node_frequency_impl(instance, tree, &[]);
+            let cache_store = (!instance.skips_frequency_cache(tree)).then(|| {
+                let cache_name = instance.freq_cache_static_name();
+                quote! { #cache_name.store(#frequency, ::core::sync::atomic::Ordering::Release); }
+            });
+            let doc = format!(
+                " Configures `{name}` before `main`, as `{}` does. See `ClockTree::unlocked`.",
+                instance.config_apply_function_name()
+            );
+            let cfg_attrs = instance.early_cfg_attrs();
+            quote! {
+                #cfg_attrs
+                #[doc = #doc]
+                #[inline(always)]
+                pub(crate) fn #fn_name(clocks: &mut ClockTree, config: #ty_name) {
+                    #config_field = Some(config);
+                    #cache_store
+                    #hal_impl(clocks, config);
+                }
+            }
+        } else {
+            quote! {}
+        };
+
+        Ok(quote! {
+            #configure
+            #request
+        })
+    }
+
     fn list_of_fixed_frequencies(&self) -> Option<Vec<u32>> {
         self.values.as_ref().and_then(|d| d.as_enum_values())
     }
@@ -270,6 +404,7 @@ impl Source {
                 }
 
                 impl #ty_name {
+                    #[inline(always)]
                     pub fn value(&self) -> u32 {
                         match self {
                            #(#ty_name::#values => #frequencies,)*
@@ -320,6 +455,7 @@ impl Source {
                 }
 
                 impl #ty_name {
+                    #[inline(always)]
                     pub fn value(&self) -> u32 {
                         self.0
                     }
@@ -350,6 +486,30 @@ impl ClockTreeNodeType for DerivedClockSource {
         self.source_options.wake_locking()
     }
 
+    fn early_init(&self) -> EarlyInit {
+        self.source_options.early_init()
+    }
+
+    fn has_early_request(&self) -> bool {
+        true
+    }
+
+    fn early_init_functions(
+        &self,
+        instance: &ClockTreeNodeInstance,
+        tree: &ProcessedClockData,
+    ) -> Result<TokenStream> {
+        let from = instance.resolve_node(tree, &self.from);
+        let Some(source) = from.early_request_call(instance)? else {
+            anyhow::bail!(
+                "Clock node `{}` is `early_init`, so its source `{}` must be an `early_init` source",
+                instance.name_str(),
+                from.name_str()
+            );
+        };
+        self.source_options.early_init_impl(instance, tree, source)
+    }
+
     fn input_clocks(
         &self,
         _instance: &ClockTreeNodeInstance,
@@ -357,6 +517,14 @@ impl ClockTreeNodeType for DerivedClockSource {
     ) -> Vec<String> {
         // Note: Group-local derived clock are not supported.
         vec![self.from.clone()]
+    }
+
+    fn root_source(
+        &self,
+        _instance: &ClockTreeNodeInstance,
+        _tree: &ProcessedClockData,
+    ) -> RootSource {
+        RootSource::PassThrough(self.from.clone())
     }
 
     fn validate_source_data(
@@ -368,6 +536,10 @@ impl ClockTreeNodeType for DerivedClockSource {
             ctx.has_clock(instance, &self.from),
             "Clock `{}` is not defined",
             self.from
+        );
+        anyhow::ensure!(
+            self.source_options.adjustable.is_none(),
+            "`adjustable` is not supported on derived sources"
         );
 
         self.source_options.validate_source_data(instance, ctx)

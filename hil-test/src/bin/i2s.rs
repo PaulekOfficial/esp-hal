@@ -32,17 +32,23 @@ macro_rules! i2s_instance_resources {
         let peripherals = esp_hal::init(
             esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()),
         );
+        hil_test::init_logger!(peripherals);
         let i2s: esp_hal::i2s::AnyI2s<'static> = peripherals.$i2s.into();
         let dma_channel = i2s_test_dma_channel!(peripherals, $i2s);
 
-        #[cfg(not(esp32c5))]
+        #[cfg(not(any(esp32c5, esp32c61)))]
         let (_, dout) = hil_test::common_test_pins!(peripherals);
+
+        // On the ESP32-C61 HIL runner, loopback data on the common test pins comes back with extra
+        // bits set, so use the HP pair instead.
+        #[cfg(esp32c61)]
+        let (dout, _) = hil_test::hp_test_pins!(peripherals);
 
         // there are some random pulses counted on ESP32-C5 in our HIL setup
         // with the common test pin, so just use a fixed GPIO pin which is not used for anything
         // else in this test on that chip in the hope it will fix it
         #[cfg(esp32c5)]
-        let dout = peripherals.GPIO6;
+        let dout = peripherals.GPIO7;
 
         let dout = dout.degrade();
         (i2s, dma_channel, dout)
@@ -51,10 +57,19 @@ macro_rules! i2s_instance_resources {
 
 #[embedded_test::tests(default_timeout = 3, executor = hil_test::Executor::new())]
 mod tests {
+    #[cfg(not(i2s_version = "1"))]
+    use esp_hal::i2s::master::Alignment;
     use esp_hal::{
         Async,
         delay::Delay,
-        dma::{DmaDescriptor, DmaRxBuf, DmaTxBuf, DmaTxStreamBuf, aligned::InternalMemory},
+        dma::{
+            BurstSize,
+            DmaDescriptor,
+            DmaRxBuf,
+            DmaTxBuf,
+            DmaTxStreamBuf,
+            aligned::InternalMemory,
+        },
         dma_rx_stream_buffer,
         dma_tx_stream_buffer,
         gpio::{AnyPin, NoPin, Pin},
@@ -78,6 +93,20 @@ mod tests {
     }
 
     const BUFFER_SIZE: usize = 2000;
+
+    // A 4-byte minimum burst makes the 8000 B read buffers 4092 B descriptors. On chips with a
+    // 12-bit `rx_eof_num`, the I2S raises its EOF about 4 KB into the read, so in the last
+    // descriptor.
+    const RX_MIN_BURSTS: [Option<BurstSize>; 2] = [None, Some(BurstSize::Size4)];
+
+    fn with_min_burst(buffer: DmaRxBuf, min: Option<BurstSize>) -> DmaRxBuf {
+        let (descriptors, buffer) = buffer.split();
+        match min {
+            Some(min) => DmaRxBuf::new_with_min_burst(descriptors, buffer, min),
+            None => DmaRxBuf::new(descriptors, buffer),
+        }
+        .unwrap()
+    }
 
     #[derive(Clone)]
     struct SampleSource {
@@ -422,28 +451,32 @@ mod tests {
             .with_din(din)
             .build();
 
-        for _ in 0..10 {
-            let rx_transfer = i2s_rx.read(rx_buffer).unwrap();
-            let (res, i2s_rx_back, done_rx) = rx_transfer.wait();
-            assert!(res.is_ok(), "I2S read transfer failed: {:?}", res.err());
+        for min_burst in RX_MIN_BURSTS {
+            rx_buffer = with_min_burst(rx_buffer, min_burst);
 
-            assert!(done_rx.number_of_received_bytes() != 0);
+            for _ in 0..10 {
+                let rx_transfer = i2s_rx.read(rx_buffer).unwrap();
+                let (res, i2s_rx_back, done_rx) = rx_transfer.wait();
+                assert!(res.is_ok(), "I2S read transfer failed: {:?}", res.err());
 
-            let mut tmp = [0u8; 8000];
-            let read = done_rx.read_received_data(&mut tmp);
+                assert!(done_rx.number_of_received_bytes() != 0);
 
-            // I2S RX might not fill each buffer for every descriptor - so the read byte count might
-            // be less than the buffer size, but it should never be zero if the transfer
-            // completed successfully.
-            assert!(read != 0);
+                let mut tmp = [0u8; 8000];
+                let read = done_rx.read_received_data(&mut tmp);
 
-            let l = read - read % 4;
-            for chunk in tmp[..l].chunks(4) {
-                assert_eq!(chunk, [1, 0, 254, 255]);
+                // I2S RX might not fill each buffer for every descriptor - so the read byte count
+                // might be less than the buffer size, but it should never be zero if the transfer
+                // completed successfully.
+                assert!(read != 0);
+
+                let l = read - read % 4;
+                for chunk in tmp[..l].chunks(4) {
+                    assert_eq!(chunk, [1, 0, 254, 255]);
+                }
+
+                i2s_rx = i2s_rx_back;
+                rx_buffer = done_rx;
             }
-
-            i2s_rx = i2s_rx_back;
-            rx_buffer = done_rx;
         }
     }
 
@@ -483,30 +516,34 @@ mod tests {
             .with_din(din)
             .build();
 
-        for _ in 0..10 {
-            let mut rx_transfer = i2s_rx.read(rx_buffer).unwrap();
-            rx_transfer.wait_for_done_async().await.unwrap();
-            assert_eq!(rx_transfer.is_done(), true);
-            let (res, i2s_rx_back, done_rx) = rx_transfer.wait_async().await;
-            assert!(res.is_ok(), "I2S read transfer failed: {:?}", res.err());
+        for min_burst in RX_MIN_BURSTS {
+            rx_buffer = with_min_burst(rx_buffer, min_burst);
 
-            assert!(done_rx.number_of_received_bytes() != 0);
+            for _ in 0..10 {
+                let mut rx_transfer = i2s_rx.read(rx_buffer).unwrap();
+                rx_transfer.wait_for_done_async().await.unwrap();
+                assert_eq!(rx_transfer.is_done(), true);
+                let (res, i2s_rx_back, done_rx) = rx_transfer.wait_async().await;
+                assert!(res.is_ok(), "I2S read transfer failed: {:?}", res.err());
 
-            let mut tmp = [0u8; 8000];
-            let read = done_rx.read_received_data(&mut tmp);
+                assert!(done_rx.number_of_received_bytes() != 0);
 
-            // I2S RX might not fill each buffer for every descriptor - so the read byte count might
-            // be less than the buffer size, but it should never be zero if the transfer
-            // completed successfully.
-            assert!(read != 0);
+                let mut tmp = [0u8; 8000];
+                let read = done_rx.read_received_data(&mut tmp);
 
-            let l = read - read % 4;
-            for chunk in tmp[..l].chunks(4) {
-                assert_eq!(chunk, [1, 0, 254, 255]);
+                // I2S RX might not fill each buffer for every descriptor - so the read byte count
+                // might be less than the buffer size, but it should never be zero if the transfer
+                // completed successfully.
+                assert!(read != 0);
+
+                let l = read - read % 4;
+                for chunk in tmp[..l].chunks(4) {
+                    assert_eq!(chunk, [1, 0, 254, 255]);
+                }
+
+                i2s_rx = i2s_rx_back;
+                rx_buffer = done_rx;
             }
-
-            i2s_rx = i2s_rx_back;
-            rx_buffer = done_rx;
         }
     }
 
@@ -698,6 +735,125 @@ mod tests {
         }
     }
 
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn run_test_i2s0_loopback_data_formats(
+        tx_data_format: DataFormat,
+        rx_data_format: DataFormat,
+        tx_alignment: Alignment,
+        rx_alignment: Alignment,
+        mut expected: &[u8],
+    ) {
+        use core::cmp::min;
+
+        use esp_hal::i2s::master::{Endianness, TdmUnitConfig};
+
+        let (i2s, dma_channel, dout): (AnyI2s, AnyI2sDmaChannel, AnyPin) =
+            i2s_instance_resources!(I2S0);
+        let spawner = unsafe { embassy_executor::Spawner::for_current_executor().await };
+
+        let rx_buffer = dma_rx_stream_buffer!(BUFFER_SIZE, 128);
+        let tx_buffer = dma_tx_stream_buffer!(BUFFER_SIZE, 128);
+
+        let i2s = I2s::new(
+            i2s,
+            dma_channel,
+            TdmConfig::default()
+                .with_signal_loopback(true)
+                .with_tx_config(
+                    TdmUnitConfig::new_tdm_philips()
+                        .with_sample_rate(Rate::from_hz(16000))
+                        .with_data_format(tx_data_format)
+                        // By using big-endian we maintain the byte ordering between the
+                        // representation in memory and in the i2s stream (the naming is very
+                        // confusing here). This simplifies the loopback test.
+                        .with_endianness(Endianness::BigEndian)
+                        // Ensures that all the data goes out to i2s stream unchanged
+                        .with_channels(Channels::STEREO)
+                        .with_alignment(tx_alignment),
+                )
+                .with_rx_config(
+                    TdmUnitConfig::new_tdm_philips()
+                        .with_sample_rate(Rate::from_hz(16000))
+                        .with_data_format(rx_data_format)
+                        // By using big-endian we maintain the byte ordering between the
+                        // representation in memory and in the i2s stream (the naming is very
+                        // confusing here). This simplifies the loopback test.
+                        .with_endianness(Endianness::BigEndian)
+                        // Ensures that all the data from the i2s stream comes back in
+                        .with_channels(Channels::STEREO)
+                        .with_alignment(rx_alignment),
+                ),
+        )
+        .unwrap()
+        .into_async();
+
+        let (din, dout) = unsafe { dout.split() };
+
+        let i2s_tx = i2s
+            .i2s_tx
+            .with_bclk(NoPin)
+            .with_ws(NoPin)
+            .with_dout(dout)
+            .build();
+
+        let i2s_rx = i2s
+            .i2s_rx
+            .with_bclk(NoPin)
+            .with_ws(NoPin)
+            .with_din(din)
+            .build();
+
+        let mut rx_transfer = i2s_rx.read(rx_buffer).ok().unwrap();
+        spawner.spawn(writer(tx_buffer, i2s_tx).unwrap());
+
+        let mut buffer = [0u8; 8];
+        while !expected.is_empty() {
+            rx_transfer.wait_for_available_async().await.unwrap();
+            let len = min(buffer.len(), expected.len());
+            let n = rx_transfer.pop(&mut buffer[..len]);
+            assert_eq!(&buffer[..n], &expected[..n]);
+            expected = &expected[n..];
+        }
+    }
+
+    // For the tests where we change the tx data format we want to keep rx on Data8Channel8 so
+    // that we capture all the data
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn run_test_data_formats_tx(
+        data_format: DataFormat,
+        alignment: Alignment,
+        expected: &[u8],
+    ) {
+        use esp_hal::i2s::master::Alignment;
+
+        run_test_i2s0_loopback_data_formats(
+            data_format,
+            DataFormat::Data8Channel8,
+            alignment,
+            Alignment::Left,
+            expected,
+        )
+        .await;
+    }
+
+    // For the tests where we change the rx data format we want to keep tx on Data32Channel32 so
+    // that we know we're sending all the data
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn run_test_data_formats_rx(
+        data_format: DataFormat,
+        alignment: Alignment,
+        expected: &[u8],
+    ) {
+        run_test_i2s0_loopback_data_formats(
+            DataFormat::Data32Channel32,
+            data_format,
+            Alignment::Left,
+            alignment,
+            expected,
+        )
+        .await;
+    }
+
     #[test]
     #[cfg(soc_has_i2s0)]
     async fn test_i2s_loopback_async_i2s0() {
@@ -872,20 +1028,404 @@ mod tests {
         let (i2s, dma_channel, _) = i2s_instance_resources!(I2S0);
         run_test_i2s_rx_half_sample_bits_regression(i2s, dma_channel);
     }
+
+    /// Returns the MCLK frequency in Hz, measured over 20 ms.
+    #[cfg(all(pcnt_driver_supported, not(i2s_version = "1")))]
+    fn measure_mclk_hz(counter: &super::EdgeCounter<'_>) -> u64 {
+        use esp_hal::time::{Duration, Instant};
+
+        // The counter resets at the limit. Poll faster than 30000 edges.
+        const LIMIT: i16 = 30000;
+        counter.unit.set_high_limit(Some(LIMIT)).unwrap();
+
+        // The first window runs code that is not in the cache yet. A stall between reading the
+        // counter and reading the time counts edges outside the timed window, so only the second
+        // window counts.
+        let mut hz = 0;
+        for _ in 0..2 {
+            let mut edges = 0u64;
+            let mut last = counter.unit.value();
+            let start = Instant::now();
+            loop {
+                let value = counter.unit.value();
+                let elapsed = start.elapsed();
+                edges += (value as i32 - last as i32).rem_euclid(LIMIT as i32) as u64;
+                last = value;
+                if elapsed >= Duration::from_millis(20) {
+                    hz = edges * 1_000_000 / elapsed.as_micros();
+                    break;
+                }
+            }
+        }
+        hz
+    }
+
+    /// Configures each sample rate in sequence and checks that MCLK is 256 times the rate.
+    #[cfg(all(pcnt_driver_supported, not(i2s_version = "1")))]
+    fn run_test_i2s_mclk_frequency(sample_rates: &[u32]) {
+        use esp_hal::i2s::master::TdmUnitConfig;
+
+        let (i2s, dma_channel, pin): (AnyI2s, AnyI2sDmaChannel, AnyPin) =
+            i2s_instance_resources!(I2S0);
+        let (input, output) = unsafe { pin.split() };
+        let counter = super::EdgeCounter::new(input);
+
+        let unit_config = |rate| {
+            TdmUnitConfig::new_tdm_philips()
+                .with_sample_rate(Rate::from_hz(rate))
+                .with_data_format(DataFormat::Data16Channel16)
+                .with_channels(Channels::STEREO)
+        };
+
+        // MCLK shows the RX clock.
+        let mut i2s_rx = I2s::new(
+            i2s,
+            dma_channel,
+            TdmConfig::default()
+                .with_tx_config(unit_config(sample_rates[0]))
+                .with_rx_config(unit_config(sample_rates[0])),
+        )
+        .unwrap()
+        .with_mclk(output)
+        .i2s_rx
+        .build();
+
+        for (i, &rate) in sample_rates.iter().enumerate() {
+            if i > 0 {
+                i2s_rx.apply_config(&unit_config(rate)).unwrap();
+            }
+
+            let expected = rate as u64 * 256;
+            let hz = measure_mclk_hz(&counter);
+            assert!(
+                hz.abs_diff(expected) <= expected / 2000,
+                "MCLK is {} Hz, expected {} Hz",
+                hz,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, pcnt_driver_supported, not(i2s_version = "1")))]
+    fn test_i2s_mclk_frequency_44100_i2s0() {
+        run_test_i2s_mclk_frequency(&[44100]);
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, pcnt_driver_supported, not(i2s_version = "1")))]
+    fn test_i2s_mclk_frequency_48000_i2s0() {
+        run_test_i2s_mclk_frequency(&[48000]);
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, pcnt_driver_supported, not(i2s_version = "1")))]
+    fn test_i2s_mclk_frequency_reconfigure_i2s0() {
+        // From a 160 MHz source, the MCLK divider changes from 39 + 1/16 to 13 + 1/48.
+        // The 96 MHz source of ESP32-H2 and ESP32-H4 needs lower rates for the same dividers.
+        cfg_select! {
+            any(esp32h2, esp32h4) => run_test_i2s_mclk_frequency(&[9600, 28800]),
+            _ => run_test_i2s_mclk_frequency(&[16000, 48000]),
+        }
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_rx_32() {
+        run_test_data_formats_rx(
+            DataFormat::Data32Channel32,
+            Alignment::Left,
+            &[1, 6, 11, 16, 21, 26, 31, 36],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_rx_32_24_left() {
+        run_test_data_formats_rx(
+            DataFormat::Data32Channel24,
+            Alignment::Left,
+            &[1, 6, 11, 21, 26, 31, 41, 46],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_rx_32_16_left() {
+        run_test_data_formats_rx(
+            DataFormat::Data32Channel16,
+            Alignment::Left,
+            &[1, 6, 21, 26, 41, 46, 61, 66],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_rx_32_16_right() {
+        run_test_data_formats_rx(
+            DataFormat::Data32Channel16,
+            Alignment::Right,
+            &[11, 16, 31, 36, 51, 56, 71, 76],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_rx_32_8_left() {
+        run_test_data_formats_rx(
+            DataFormat::Data32Channel8,
+            Alignment::Left,
+            &[1, 21, 41, 61, 81, 101, 8, 28],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_rx_16() {
+        run_test_data_formats_rx(
+            DataFormat::Data16Channel16,
+            Alignment::Left,
+            &[1, 6, 11, 16, 21, 26, 31, 36],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_rx_16_8_left() {
+        run_test_data_formats_rx(
+            DataFormat::Data16Channel8,
+            Alignment::Left,
+            &[1, 11, 21, 31, 41, 51, 61, 71],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_rx_8() {
+        run_test_data_formats_rx(
+            DataFormat::Data8Channel8,
+            Alignment::Left,
+            &[1, 6, 11, 16, 21, 26, 31, 36],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_tx_32_24_left() {
+        run_test_data_formats_tx(
+            DataFormat::Data32Channel24,
+            Alignment::Left,
+            &[1, 6, 11, 0, 16, 21, 26, 0],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_tx_32_16_left() {
+        run_test_data_formats_tx(
+            DataFormat::Data32Channel16,
+            Alignment::Left,
+            &[1, 6, 0, 0, 11, 16, 0, 0],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_tx_32_16_right() {
+        use esp_hal::i2s::master::Alignment;
+
+        run_test_data_formats_tx(
+            DataFormat::Data32Channel16,
+            Alignment::Right,
+            &[0, 0, 1, 6, 0, 0, 11, 16],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_tx_32_8_left() {
+        run_test_data_formats_tx(
+            DataFormat::Data32Channel8,
+            Alignment::Left,
+            &[1, 0, 0, 0, 6, 0, 0, 0],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_tx_16() {
+        run_test_data_formats_tx(
+            DataFormat::Data16Channel16,
+            Alignment::Left,
+            &[1, 6, 11, 16, 21, 26, 31, 36],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_tx_16_8_left() {
+        run_test_data_formats_tx(
+            DataFormat::Data16Channel8,
+            Alignment::Left,
+            &[1, 0, 6, 0, 11, 0, 16, 0],
+        )
+        .await;
+    }
+
+    #[test]
+    #[cfg(all(soc_has_i2s0, not(i2s_version = "1")))]
+    async fn test_tx_8() {
+        run_test_data_formats_tx(
+            DataFormat::Data8Channel8,
+            Alignment::Left,
+            &[1, 6, 11, 16, 21, 26, 31, 36],
+        )
+        .await;
+    }
 }
 
 #[cfg(esp32)]
 #[embedded_test::tests(default_timeout = 3, executor = hil_test::Executor::new())]
 mod i2s_parallel_tests {
+    use core::cell::RefCell;
+
+    use critical_section::Mutex as CsMutex;
     use esp_hal::{
+        Blocking,
+        delay::Delay,
         dma::I2sDmaChannel,
         gpio::NoPin,
+        handler,
         i2s::{
             AnyI2s,
-            parallel::{I2sParallel, TxSixteenBits},
+            parallel::{
+                I2sParallel,
+                I2sParallelInterrupt,
+                I2sParallelTransfer,
+                TxEightBits,
+                TxSixteenBits,
+            },
         },
-        time::Rate,
+        interrupt::{InterruptHandler, Priority},
+        time::{Duration, Rate},
+        timer::{OneShotTimer, timg::TimerGroup},
     };
+    use portable_atomic::{AtomicUsize, Ordering};
+
+    static ISR_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    type BlockingTransfer = I2sParallelTransfer<'static, esp_hal::dma::DmaTxBuf, Blocking>;
+
+    // The ongoing transfer, so the ISR can query and clear interrupt flags
+    // through it (the driver itself is consumed by `send`).
+    static TRANSFER: CsMutex<RefCell<Option<BlockingTransfer>>> = CsMutex::new(RefCell::new(None));
+
+    extern "C" fn i2s_parallel_isr() {
+        critical_section::with(|cs| {
+            if let Some(xfer) = TRANSFER.borrow_ref(cs).as_ref() {
+                let active = xfer.interrupts();
+                xfer.clear_interrupts(active);
+            }
+        });
+        ISR_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn poll_until(mut condition: impl FnMut() -> bool, message: &str) {
+        let delay = esp_hal::delay::Delay::new();
+        for _ in 0..1000 {
+            if condition() {
+                return;
+            }
+            delay.delay_millis(1);
+        }
+        panic!("{}", message);
+    }
+
+    fn run_i2s_parallel_interrupt(i2s: AnyI2s<'static>, dma_channel: I2sDmaChannel<'static>) {
+        ISR_COUNT.store(0, Ordering::Relaxed);
+        critical_section::with(|cs| TRANSFER.replace(cs, None));
+
+        let pins = TxSixteenBits::new(
+            NoPin, NoPin, NoPin, NoPin, NoPin, NoPin, NoPin, NoPin, NoPin, NoPin, NoPin, NoPin,
+            NoPin, NoPin, NoPin, NoPin,
+        );
+        let mut i2s = I2sParallel::new(i2s, dma_channel, Rate::from_mhz(20), pins, NoPin);
+        i2s.set_interrupt_handler(InterruptHandler::new(i2s_parallel_isr, Priority::Priority1));
+
+        let mut tx_buf = esp_hal::dma_tx_buffer!(4096).unwrap();
+        tx_buf.fill(&[0x55; 512]);
+
+        // Publish the transfer so the ISR can use it, then listen.
+        // The transfer may complete before we listen; the flags still assert,
+        // so the ISR still fires.
+        let xfer = i2s
+            .send(tx_buf)
+            .map_err(|_| "failed to send buffer")
+            .unwrap();
+        critical_section::with(|cs| TRANSFER.replace(cs, Some(xfer)));
+        critical_section::with(|cs| {
+            if let Some(xfer) = TRANSFER.borrow_ref(cs).as_ref() {
+                xfer.listen(I2sParallelInterrupt::TotalEof | I2sParallelInterrupt::Done);
+            }
+        });
+
+        // Wait for the transfer to complete and the ISR to fire.
+        poll_until(
+            || {
+                critical_section::with(|cs| {
+                    TRANSFER
+                        .borrow_ref(cs)
+                        .as_ref()
+                        .is_some_and(|xfer| xfer.is_done())
+                }) && ISR_COUNT.load(Ordering::Relaxed) > 0
+            },
+            "transfer did not complete or ISR did not fire",
+        );
+        assert!(
+            ISR_COUNT.load(Ordering::Relaxed) > 0,
+            "ISR should have fired at least once"
+        );
+
+        let xfer = critical_section::with(|cs| TRANSFER.take(cs)).unwrap();
+        let (_i2s, _tx_buf) = xfer.wait();
+    }
+
+    #[test]
+    #[cfg(soc_has_i2s0)]
+    fn i2s_parallel_interrupt_i2s0() {
+        let peripherals = esp_hal::init(
+            esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()),
+        );
+        hil_test::init_logger!(peripherals);
+        let i2s = peripherals.I2S0.into();
+        let dma_channel: I2sDmaChannel<'static> = peripherals.DMA_I2S0.into();
+        run_i2s_parallel_interrupt(i2s, dma_channel);
+    }
+
+    #[test]
+    #[cfg(soc_has_i2s1)]
+    fn i2s_parallel_interrupt_i2s1() {
+        let peripherals = esp_hal::init(
+            esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()),
+        );
+        hil_test::init_logger!(peripherals);
+        let i2s = peripherals.I2S1.into();
+        let dma_channel: I2sDmaChannel<'static> = peripherals.DMA_I2S1.into();
+        run_i2s_parallel_interrupt(i2s, dma_channel);
+    }
 
     async fn run_driver_does_not_hang_when_async(
         i2s: AnyI2s<'static>,
@@ -923,6 +1463,7 @@ mod i2s_parallel_tests {
         let peripherals = esp_hal::init(
             esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()),
         );
+        hil_test::init_logger!(peripherals);
         let i2s = peripherals.I2S0.into();
         let dma_channel: esp_hal::dma::I2sDmaChannel<'static> = peripherals.DMA_I2S0.into();
         run_driver_does_not_hang_when_async(i2s, dma_channel).await;
@@ -934,9 +1475,116 @@ mod i2s_parallel_tests {
         let peripherals = esp_hal::init(
             esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()),
         );
+        hil_test::init_logger!(peripherals);
         let i2s = peripherals.I2S1.into();
         let dma_channel: esp_hal::dma::I2sDmaChannel<'static> = peripherals.DMA_I2S1.into();
         run_driver_does_not_hang_when_async(i2s, dma_channel).await;
+    }
+
+    // A transfer of this size at 2.4 MHz takes 27 us.
+    const STALL_TEST_BYTES: usize = 64;
+
+    static STALL_TIMER: CsMutex<RefCell<Option<OneShotTimer<'static, Blocking>>>> =
+        CsMutex::new(RefCell::new(None));
+
+    #[handler]
+    fn stall_longer_than_transfer() {
+        critical_section::with(|cs| {
+            STALL_TIMER
+                .borrow_ref_mut(cs)
+                .as_mut()
+                .unwrap()
+                .clear_interrupt()
+        });
+        Delay::new().delay_micros(50);
+    }
+
+    // Returns the driver at `rate`, a counter of the edges on its clock output, and a timer.
+    fn edge_counting_driver(
+        rate: Rate,
+    ) -> (
+        I2sParallel<'static, Blocking>,
+        super::EdgeCounter<'static>,
+        esp_hal::timer::timg::Timer<'static>,
+    ) {
+        let peripherals = esp_hal::init(
+            esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()),
+        );
+        hil_test::init_logger!(peripherals);
+        let (_, dout) = hil_test::common_test_pins!(peripherals);
+        let (clock_in, clock_out) = unsafe { dout.split() };
+        let counter = super::EdgeCounter::new(clock_in);
+
+        let pins = TxEightBits::new(NoPin, NoPin, NoPin, NoPin, NoPin, NoPin, NoPin, NoPin);
+        let i2s = I2sParallel::new(
+            peripherals.I2S1,
+            peripherals.DMA_I2S1,
+            rate,
+            pins,
+            clock_out,
+        );
+
+        (i2s, counter, TimerGroup::new(peripherals.TIMG0).timer0)
+    }
+
+    #[test]
+    fn send_does_not_hang_when_interrupted() {
+        let (mut i2s, mut counter, timer) = edge_counting_driver(Rate::from_khz(2400));
+        let mut tx_buf = esp_hal::dma_tx_buffer!(STALL_TEST_BYTES).unwrap();
+        tx_buf.fill(&[0x55; STALL_TEST_BYTES]);
+
+        let mut timer = OneShotTimer::new(timer);
+        timer.set_interrupt_handler(stall_longer_than_transfer);
+        timer.listen();
+        critical_section::with(|cs| STALL_TIMER.replace(cs, Some(timer)));
+
+        // The interrupt comes 20 us after it is scheduled. A wait of 0 to 24 us before `send`
+        // moves the interrupt over all of `send`, in steps of 4 CPU cycles.
+        for wait_cycles in (0..24 * 240).step_by(4) {
+            critical_section::with(|cs| {
+                STALL_TIMER
+                    .borrow_ref_mut(cs)
+                    .as_mut()
+                    .unwrap()
+                    .schedule(Duration::from_micros(20))
+                    .unwrap()
+            });
+            esp_hal::xtensa_lx::timer::delay(wait_cycles);
+
+            counter.clear();
+            let xfer = i2s
+                .send(tx_buf)
+                .map_err(|_| "failed to send buffer")
+                .unwrap();
+            (i2s, tx_buf) = xfer.wait();
+
+            // `wait` returns when TX has sent everything, so all edges are out already.
+            counter.check(STALL_TEST_BYTES as i32);
+
+            // Count the edges after the interrupt has ended.
+            Delay::new().delay_micros(60);
+            counter.check(STALL_TEST_BYTES as i32);
+        }
+    }
+
+    #[test]
+    fn send_sends_data_at_low_sample_rate() {
+        let (mut i2s, mut counter, _) = edge_counting_driver(Rate::from_khz(400));
+        let mut tx_buf = esp_hal::dma_tx_buffer!(STALL_TEST_BYTES).unwrap();
+        tx_buf.fill(&[0x55; STALL_TEST_BYTES]);
+
+        // TX samples TX_RESET with its own clock. A wait of 0 to 2 periods of that clock before
+        // `send` moves the reset over all phases of the clock.
+        for wait_cycles in (0..600).step_by(10) {
+            esp_hal::xtensa_lx::timer::delay(wait_cycles);
+            counter.clear();
+            let xfer = i2s
+                .send(tx_buf)
+                .map_err(|_| "failed to send buffer")
+                .unwrap();
+            (i2s, tx_buf) = xfer.wait();
+            counter.check(STALL_TEST_BYTES as i32);
+        }
     }
 }
 
@@ -965,11 +1613,13 @@ macro_rules! pdm_instance_resources {
         let peripherals = esp_hal::init(
             esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()),
         );
+        hil_test::init_logger!(peripherals);
+        let (clk, dout) = hil_test::common_test_pins!(peripherals);
         (
             peripherals.$i2s,
             pdm_test_dma_channel!(peripherals, $i2s),
-            peripherals.GPIO1,
-            peripherals.GPIO2,
+            clk,
+            dout,
         )
     }};
 }
@@ -996,7 +1646,8 @@ mod pdm_tx_tests {
         let tx_cfg = if info.pcm2pdm {
             PdmTxConfig::new_codec_default(Rate::from_hz(16_000), PdmSlotMode::Mono)
         } else {
-            PdmTxConfig::new_raw_default(Rate::from_hz(2_048_000), PdmSlotMode::Mono)
+            // 1.024 MHz: raw MCLK is sample_rate * 16; 2.048 MHz exceeds S31's 40 MHz XTAL.
+            PdmTxConfig::new_raw_default(Rate::from_hz(1_024_000), PdmSlotMode::Mono)
         };
         assert!(tx_cfg.validate(info).is_ok());
     }
@@ -1011,7 +1662,7 @@ mod pdm_tx_tests {
         let tx_cfg = if info.pcm2pdm {
             PdmTxConfig::new_codec_default(Rate::from_hz(16_000), PdmSlotMode::Mono)
         } else {
-            PdmTxConfig::new_raw_default(Rate::from_hz(2_048_000), PdmSlotMode::Mono)
+            PdmTxConfig::new_raw_default(Rate::from_hz(1_024_000), PdmSlotMode::Mono)
         };
         let pdm_cfg = PdmConfig::tx_only(tx_cfg);
 
@@ -1033,8 +1684,9 @@ mod pdm_tx_tests {
     #[test]
     #[cfg(soc_has_i2s0)]
     fn pdm_tx_config_validate_i2s0() {
-        let i2s = unsafe { esp_hal::peripherals::I2S0::steal() };
-        run_test_pdm_tx_config_validate(&i2s);
+        let peripherals = esp_hal::init(Default::default());
+        hil_test::init_logger!(peripherals);
+        run_test_pdm_tx_config_validate(&peripherals.I2S0);
     }
 
     #[test]
@@ -1047,8 +1699,9 @@ mod pdm_tx_tests {
     #[test]
     #[cfg(soc_has_i2s1)]
     fn pdm_tx_config_validate_i2s1() {
-        let i2s = unsafe { esp_hal::peripherals::I2S1::steal() };
-        run_test_pdm_tx_config_validate(&i2s);
+        let peripherals = esp_hal::init(Default::default());
+        hil_test::init_logger!(peripherals);
+        run_test_pdm_tx_config_validate(&peripherals.I2S1);
     }
 
     #[test]
@@ -1061,8 +1714,9 @@ mod pdm_tx_tests {
     #[test]
     #[cfg(soc_has_i2s2)]
     fn pdm_tx_config_validate_i2s2() {
-        let i2s = unsafe { esp_hal::peripherals::I2S2::steal() };
-        run_test_pdm_tx_config_validate(&i2s);
+        let peripherals = esp_hal::init(Default::default());
+        hil_test::init_logger!(peripherals);
+        run_test_pdm_tx_config_validate(&peripherals.I2S2);
     }
 
     #[test]
@@ -1095,7 +1749,8 @@ mod pdm_rx_tests {
         let rx_cfg = if info.pdm2pcm {
             PdmRxConfig::new_pcm_default(Rate::from_hz(16_000), PdmSlotMode::Mono)
         } else {
-            PdmRxConfig::new_raw_default(Rate::from_hz(2_048_000), PdmSlotMode::Mono)
+            // 1.024 MHz: raw MCLK is sample_rate * 16; 2.048 MHz exceeds S31's 40 MHz XTAL.
+            PdmRxConfig::new_raw_default(Rate::from_hz(1_024_000), PdmSlotMode::Mono)
         };
         assert!(rx_cfg.validate(info).is_ok());
     }
@@ -1110,7 +1765,7 @@ mod pdm_rx_tests {
         let rx_cfg = if info.pdm2pcm {
             PdmRxConfig::new_pcm_default(Rate::from_hz(16_000), PdmSlotMode::Mono)
         } else {
-            PdmRxConfig::new_raw_default(Rate::from_hz(2_048_000), PdmSlotMode::Mono)
+            PdmRxConfig::new_raw_default(Rate::from_hz(1_024_000), PdmSlotMode::Mono)
         };
         let pdm_cfg = PdmConfig::rx_only(rx_cfg);
 
@@ -1132,8 +1787,9 @@ mod pdm_rx_tests {
     #[test]
     #[cfg(soc_has_i2s0)]
     fn pdm_rx_config_validate_i2s0() {
-        let i2s = unsafe { esp_hal::peripherals::I2S0::steal() };
-        run_test_pdm_rx_config_validate(&i2s);
+        let peripherals = esp_hal::init(Default::default());
+        hil_test::init_logger!(peripherals);
+        run_test_pdm_rx_config_validate(&peripherals.I2S0);
     }
 
     #[test]
@@ -1147,8 +1803,9 @@ mod pdm_rx_tests {
     #[test]
     #[cfg(all(soc_has_i2s1, not(esp32)))]
     fn pdm_rx_config_validate_i2s1() {
-        let i2s = unsafe { esp_hal::peripherals::I2S1::steal() };
-        run_test_pdm_rx_config_validate(&i2s);
+        let peripherals = esp_hal::init(Default::default());
+        hil_test::init_logger!(peripherals);
+        run_test_pdm_rx_config_validate(&peripherals.I2S1);
     }
 
     #[test]
@@ -1161,8 +1818,9 @@ mod pdm_rx_tests {
     #[test]
     #[cfg(soc_has_i2s2)]
     fn pdm_rx_config_validate_i2s2() {
-        let i2s = unsafe { esp_hal::peripherals::I2S2::steal() };
-        run_test_pdm_rx_config_validate(&i2s);
+        let peripherals = esp_hal::init(Default::default());
+        hil_test::init_logger!(peripherals);
+        run_test_pdm_rx_config_validate(&peripherals.I2S2);
     }
 
     #[test]
@@ -1175,7 +1833,7 @@ mod pdm_rx_tests {
 
 struct EdgeCounter<'a> {
     #[cfg(pcnt_driver_supported)]
-    unit: esp_hal::pcnt::unit::Unit<'a, 0>,
+    unit: esp_hal::pcnt::unit::Unit<'a>,
 
     phantom: core::marker::PhantomData<&'a ()>,
 }
@@ -1183,8 +1841,7 @@ struct EdgeCounter<'a> {
 #[cfg(pcnt_driver_supported)]
 impl<'a> EdgeCounter<'a> {
     fn new<'i>(input: impl esp_hal::gpio::interconnect::PeripheralInput<'i>) -> Self {
-        let pcnt = esp_hal::pcnt::Pcnt::new(unsafe { esp_hal::peripherals::PCNT::steal() });
-        let unit = pcnt.unit0;
+        let unit = esp_hal::pcnt::Unit::new(unsafe { esp_hal::peripherals::PCNT0_UNIT0::steal() });
         unit.channel0.set_edge_signal(input);
         unit.channel0.set_input_mode(
             esp_hal::pcnt::channel::EdgeMode::Hold,

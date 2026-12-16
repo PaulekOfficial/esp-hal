@@ -22,13 +22,10 @@ pub(crate) fn reset_wifi_mac() {
 
 pub(crate) fn init_clocks() {
     // from `esp_perip_clk_init`
-    const SYSTEM_WIFI_CLK_UNUSED_BIT5: u32 = 1 << 5;
-    const SYSTEM_WIFI_CLK_UNUSED_BIT12: u32 = 1 << 12;
-    const WIFI_BT_SDIO_CLK: u32 = SYSTEM_WIFI_CLK_UNUSED_BIT5 | SYSTEM_WIFI_CLK_UNUSED_BIT12;
-
-    regs!(APB_CTRL)
-        .wifi_clk_en()
-        .modify(|r, w| unsafe { w.bits(r.bits() & !WIFI_BT_SDIO_CLK | SYSTEM_WIFI_CLK_EN) });
+    regs!(APB_CTRL).wifi_clk_en().modify(|r, w| {
+        unsafe { w.bits(r.bits() | SYSTEM_WIFI_CLK_EN) };
+        w.unused_bit5().clear_bit()
+    });
 }
 
 pub(crate) fn deinit_clocks() {
@@ -41,29 +38,7 @@ pub(crate) fn deinit_clocks() {
 }
 
 pub(crate) fn ble_rtc_clk_init() {
-    regs!(MODEM_CLKRST).modem_lp_timer_conf().modify(|_, w| {
-        w.lp_timer_sel_xtal32k().clear_bit();
-        w.lp_timer_sel_xtal().set_bit();
-        w.lp_timer_sel_8m().clear_bit();
-        w.lp_timer_sel_rtc_slow().clear_bit()
-    });
-
-    let xtal_frequency = esp_hal::clock::xtal_clock();
-    let bt_lpclk_target = match xtal_frequency.as_mhz() {
-        26 => 40000,
-        // 40MHz
-        _ => 32000,
-    };
-    let divider = xtal_frequency.as_hz() / (5 * bt_lpclk_target) - 1;
-
-    regs!(MODEM_CLKRST)
-        .modem_lp_timer_conf()
-        .modify(|_, w| unsafe { w.lp_timer_clk_div_num().bits(divider as u8) });
-
-    regs!(MODEM_CLKRST).etm_clk_conf().modify(|_, w| {
-        w.etm_clk_active().set_bit();
-        w.etm_clk_sel().clear_bit()
-    });
+    // `BLE_LP_CLK` is programmed by the clock tree.
 }
 
 pub(crate) fn reset_rpa() {

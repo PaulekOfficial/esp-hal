@@ -1,10 +1,8 @@
 //! Wi-Fi sniffer.
 
-use core::marker::PhantomData;
-
 use esp_sync::NonReentrantMutex;
 
-use super::{RxControlInfo, SNIFFER_BIT, release, try_acquire};
+use super::{RxControlInfo, SNIFFER_BIT, WifiRefGuard, release, try_acquire};
 use crate::{
     WifiError,
     sys::include::{
@@ -17,6 +15,7 @@ use crate::{
         wifi_pkt_rx_ctrl_t,
         wifi_promiscuous_pkt_t,
         wifi_promiscuous_pkt_type_t,
+        wifi_promiscuous_pkt_type_t_WIFI_PKT_MISC,
     },
     wifi::esp_wifi_result,
 };
@@ -30,9 +29,11 @@ pub struct PromiscuousPkt<'a> {
     pub rx_cntl: RxControlInfo,
     /// Frame type of the received packet.
     pub frame_type: wifi_promiscuous_pkt_type_t,
-    /// Length of the received packet.
+    /// Length of [`Self::data`].
     pub len: usize,
-    /// Data contained in the received packet.
+    /// Frame bytes without the Frame Check Sequence (FCS).
+    ///
+    /// Empty for miscellaneous or receive-error callbacks.
     pub data: &'a [u8],
 }
 
@@ -40,14 +41,22 @@ pub struct PromiscuousPkt<'a> {
 impl PromiscuousPkt<'_> {
     /// # Safety
     ///
-    /// When calling this, you have to ensure, that `buf` points to a valid
-    /// [wifi_promiscuous_pkt_t].
+    /// `buf` must point to a live vendor promiscuous callback buffer of `frame_type`.
+    /// The returned packet must not outlive that buffer.
     pub(crate) unsafe fn from_raw(
         buf: *const wifi_promiscuous_pkt_t,
         frame_type: wifi_promiscuous_pkt_type_t,
     ) -> Self {
         let rx_cntl = unsafe { RxControlInfo::from_raw(&(*buf).rx_ctrl) };
-        let len = rx_cntl.sig_len as usize;
+        // `sig_len` includes FCS bytes beyond the valid buffer length.
+        // Only successful non-MISC frames have valid payloads.
+        // https://github.com/espressif/esp-idf/blob/4dbfecac7e3/examples/network/simple_sniffer/main/cmd_sniffer.c#L135-L148
+        let len =
+            if frame_type == wifi_promiscuous_pkt_type_t_WIFI_PKT_MISC || rx_cntl.rx_state != 0 {
+                0
+            } else {
+                (rx_cntl.sig_len as usize).saturating_sub(4)
+            };
         PromiscuousPkt {
             rx_cntl,
             frame_type,
@@ -78,12 +87,12 @@ unsafe extern "C" fn promiscuous_rx_cb(buf: *mut core::ffi::c_void, frame_type: 
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[instability::unstable]
 #[non_exhaustive]
-pub struct Sniffer<'d> {
-    _phantom: PhantomData<&'d ()>,
+pub struct Sniffer {
+    _wifi_guard: WifiRefGuard,
 }
 
-impl Sniffer<'_> {
-    pub(crate) fn new() -> Self {
+impl Sniffer {
+    pub(crate) fn new(guard: WifiRefGuard) -> Self {
         assert!(try_acquire(SNIFFER_BIT), "sniffer already in use");
 
         // If registering the callback fails we panic, so release the singleton
@@ -95,9 +104,7 @@ impl Sniffer<'_> {
             unwrap!(res);
         }
 
-        Self {
-            _phantom: PhantomData,
-        }
+        Self { _wifi_guard: guard }
     }
 
     /// Set promiscuous mode enabled or disabled.
@@ -108,6 +115,9 @@ impl Sniffer<'_> {
     }
 
     /// Transmit a raw frame.
+    ///
+    /// Returns [`WifiError::Unsupported`] when `use_sta_interface` is `false` and the
+    /// `ESP_RADIO_CONFIG_WIFI_SOFTAP_SUPPORT` configuration option is disabled.
     #[instability::unstable]
     pub fn send_raw_frame(
         &mut self,
@@ -115,6 +125,10 @@ impl Sniffer<'_> {
         buffer: &[u8],
         use_internal_seq_num: bool,
     ) -> Result<(), WifiError> {
+        if !use_sta_interface && cfg!(not(wifi_softap_support)) {
+            return Err(WifiError::Unsupported);
+        }
+
         esp_wifi_result!(unsafe {
             esp_wifi_80211_tx(
                 if use_sta_interface {
@@ -136,7 +150,7 @@ impl Sniffer<'_> {
     }
 }
 
-impl Drop for Sniffer<'_> {
+impl Drop for Sniffer {
     fn drop(&mut self) {
         // Clear the user callback first so the C trampoline becomes a no-op even
         // if it fires during the teardown window below.

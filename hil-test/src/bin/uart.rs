@@ -1,7 +1,11 @@
 //! UART Test
+//!
+//! The tests drive UART0, which the serial logger uses on chips without USB-Serial-JTAG, so they
+//! log over RTT.
 
 //% CHIP_FILTER: uart_driver_supported
-//% FEATURES: unstable embassy
+//% FEATURES: unstable embassy log-rtt
+//% DEFAULT-FEATURES: false
 
 #![no_std]
 #![no_main]
@@ -29,11 +33,10 @@ mod tests {
 
     #[init]
     fn init() -> Context {
-        let config =
-            cfg_select! {
-                esp32s31 => esp_hal::Config::default(),
-                _ => esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()),
-            };
+        let config = cfg_select! {
+            esp32s31 => esp_hal::Config::default(),
+            _ => esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()),
+        };
         let peripherals = esp_hal::init(config);
 
         let (rx, tx) = hil_test::common_test_pins!(peripherals);
@@ -161,13 +164,12 @@ mod tests {
         // working as expected. We will also using different clock sources
         // while we're at it.
 
-        let fastest_clock_source =
-            cfg_select! {
-                esp32c2 => ClockSource::PllF40m,
-                any(esp32c5, esp32c6, esp32c61, esp32p4, esp32s31) => ClockSource::PllF80m,
-                esp32h2 => ClockSource::PllF48m,
-                _ => ClockSource::Apb,
-            };
+        let fastest_clock_source = cfg_select! {
+            esp32c2 => ClockSource::PllF40m,
+            any(esp32c5, esp32c6, esp32c61, esp32p4, esp32s31) => ClockSource::PllF80m,
+            any(esp32h2, esp32h4) => ClockSource::PllF48m,
+            _ => ClockSource::Apb,
+        };
 
         let configs = [
             #[cfg(not(soc_has_clock_node_ref_tick))]
@@ -380,7 +382,7 @@ mod async_tests {
         Async,
         Blocking,
         interrupt::Priority,
-        peripherals::FROM_CPU_INTR1,
+        peripherals::FROM_CPU_INTR2,
         timer::timg::TimerGroup,
         uart::{self, Uart, UartRx},
     };
@@ -388,7 +390,7 @@ mod async_tests {
     use hil_test::mk_static;
 
     struct Context {
-        interrupt: FROM_CPU_INTR1<'static>,
+        interrupt: FROM_CPU_INTR2<'static>,
         uart: Uart<'static, Async>,
     }
 
@@ -426,10 +428,10 @@ mod async_tests {
             .into_async();
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         Context {
-            interrupt: peripherals.FROM_CPU_INTR1,
+            interrupt: peripherals.FROM_CPU_INTR2,
             uart,
         }
     }
@@ -458,7 +460,7 @@ mod async_tests {
         let (rx, mut tx) = ctx.uart.into_blocking().split();
 
         let interrupt_executor =
-            mk_static!(InterruptExecutor<1>, InterruptExecutor::new(ctx.interrupt));
+            mk_static!(InterruptExecutor<2>, InterruptExecutor::new(ctx.interrupt));
 
         let signal = &*mk_static!(Signal<CriticalSectionRawMutex, ()>, Signal::new());
 
@@ -521,7 +523,7 @@ mod async_tx_rx {
         timer::timg::TimerGroup,
         uart::{self, RxConfig, RxError, RxErrorKind, UartRx, UartTx},
     };
-    use hil_test::{assert, assert_eq, assert_ne};
+    use hil_test::{assert, assert_eq, assert_matches, assert_ne};
 
     struct Context {
         rx: UartRx<'static, Async>,
@@ -542,7 +544,7 @@ mod async_tx_rx {
         let (rx, tx) = hil_test::common_test_pins!(peripherals);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let tx = UartTx::new(peripherals.UART0, uart::Config::default())
             .unwrap()
@@ -664,7 +666,7 @@ mod async_tx_rx {
         // The read is supposed to return an error because the FIFO is just 128 bytes
         // long.
         let res = ctx.rx.read_async(&mut read).await;
-        assert!(matches!(res, Err(RxError::FifoOverflowed)), "{:?}", res);
+        assert_matches!(res, Err(RxError::FifoOverflowed), "{:?}", res);
     }
 
     #[test]
@@ -677,7 +679,7 @@ mod async_tx_rx {
         // The read is supposed to return an error because the FIFO is just 128 bytes
         // long.
         let res = ctx.rx.read_async(&mut read).await;
-        assert!(matches!(res, Err(RxError::FifoOverflowed)), "{:?}", res);
+        assert_matches!(res, Err(RxError::FifoOverflowed), "{:?}", res);
 
         // Now we should be able to write and read back the same data.
         for _ in 0..5 {
@@ -743,7 +745,7 @@ mod async_tx_rx {
         )
         .await;
 
-        assert!(matches!(should_timeout, Either::Second(_)));
+        assert_matches!(should_timeout, Either::Second(_));
     }
 
     #[test]
@@ -770,7 +772,7 @@ mod async_tx_rx {
         )
         .await;
 
-        assert!(matches!(should_timeout, Either::Second(_)));
+        assert_matches!(should_timeout, Either::Second(_));
     }
 
     #[test]
@@ -804,7 +806,7 @@ mod async_tx_rx {
 
         // Default RX FIFO threshold should be more than 3 bytes, so we don't expect
         // read to become ready.
-        assert!(matches!(should_be_tx, Either::Second(_)));
+        assert_matches!(should_be_tx, Either::Second(_));
 
         let read = ctx.rx.read_async(&mut data).await;
 
@@ -876,7 +878,7 @@ mod async_tx_rx_split {
         let (rx, tx) = hil_test::common_test_pins!(peripherals);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let (rx, tx) = Uart::new(peripherals.UART0, uart::Config::default())
             .unwrap()
@@ -976,7 +978,7 @@ mod uhci {
     #[test]
     fn test_send_receive(ctx: Context) {
         let timg0 = TimerGroup::new(ctx.peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, ctx.peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let (rx, tx) = hil_test::common_test_pins!(ctx.peripherals);
         let uart = Uart::new(ctx.peripherals.UART0, uart::Config::default())
@@ -1033,7 +1035,7 @@ mod uhci {
     #[test]
     fn test_long_strings(ctx: Context) {
         let timg0 = TimerGroup::new(ctx.peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, ctx.peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let (rx, tx) = hil_test::common_test_pins!(ctx.peripherals);
         let uart = Uart::new(ctx.peripherals.UART0, uart::Config::default())
@@ -1090,7 +1092,7 @@ mod uhci {
     #[test]
     async fn test_send_receive_async(ctx: Context) {
         let timg0 = TimerGroup::new(ctx.peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, ctx.peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let (rx, tx) = hil_test::common_test_pins!(ctx.peripherals);
         let uart = Uart::new(ctx.peripherals.UART0, uart::Config::default())
@@ -1149,7 +1151,7 @@ mod uhci {
     #[test]
     async fn test_long_strings_async(ctx: Context) {
         let timg0 = TimerGroup::new(ctx.peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, ctx.peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let (rx, tx) = hil_test::common_test_pins!(ctx.peripherals);
         let uart = Uart::new(ctx.peripherals.UART0, uart::Config::default())
@@ -1297,7 +1299,7 @@ mod new_tests {
         );
 
         let timg0 = TimerGroup::new(p.TIMG0);
-        esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let (rx, tx) = hil_test::common_test_pins!(p);
 
@@ -1464,9 +1466,7 @@ mod new_tests {
     }
 
     fn for_each_uart_pair(mut f: impl FnMut(usize, usize)) {
-        // https://github.com/esp-rs/esp-hal/issues/6138
-        let uart_count = if cfg!(esp32) { 2 } else { UART_COUNT };
-        for (tx_num, rx_num) in (0..uart_count).map(|i| (i, (i + 1) % uart_count)) {
+        for (tx_num, rx_num) in (0..UART_COUNT).map(|i| (i, (i + 1) % UART_COUNT)) {
             f(tx_num, rx_num);
         }
     }

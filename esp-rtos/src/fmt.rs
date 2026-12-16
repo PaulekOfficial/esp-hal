@@ -51,6 +51,25 @@ macro_rules! assert_ne {
     };
 }
 
+#[cfg(feature = "defmt")]
+#[collapse_debuginfo(yes)]
+macro_rules! assert_matches {
+    ($left:expr, $pattern:pat $(if $guard:expr)? $(,)?) => {
+        ::defmt::assert!(::core::matches!($left, $pattern $(if $guard)?))
+    };
+    ($left:expr, $pattern:pat $(if $guard:expr)?, $($arg:tt)+) => {
+        ::defmt::assert!(::core::matches!($left, $pattern $(if $guard)?), $($arg)+)
+    };
+}
+
+#[cfg(not(feature = "defmt"))]
+#[collapse_debuginfo(yes)]
+macro_rules! assert_matches {
+    ($($x:tt)*) => {
+        ::core::assert_matches!($($x)*)
+    };
+}
+
 #[collapse_debuginfo(yes)]
 macro_rules! debug_assert {
     ($($x:tt)*) => {
@@ -252,6 +271,7 @@ macro_rules! unwrap {
 
 #[cold]
 #[inline(never)]
+#[track_caller]
 #[cfg(not(feature = "defmt"))]
 pub(crate) fn __unwrap_failed(arg: &str, e: impl ::core::fmt::Debug) -> ! {
     ::core::panic!("unwrap of `{}` failed: {:?}", arg, e);
@@ -259,6 +279,7 @@ pub(crate) fn __unwrap_failed(arg: &str, e: impl ::core::fmt::Debug) -> ! {
 
 #[cold]
 #[inline(never)]
+#[track_caller]
 #[cfg(not(feature = "defmt"))]
 pub(crate) fn __unwrap_failed_with_message(
     arg: &str,

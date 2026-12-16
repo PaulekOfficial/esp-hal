@@ -109,10 +109,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: esp-rs/xtensa-toolchain@v1.6
+      - uses: ./.github/actions/setup-toolchains
         with:
-          default: true
-          version: 1.97.0.0
+          xtensa: "true"
+          xtensa-default: "true"
 
       # xtensa-toolchain installs rustup and a basic toolchain, but doesn't install rust-src
       - name: rust-src
@@ -146,7 +146,7 @@ jobs:
           if [ -n "${{ needs.setup.outputs.channel }}" ]; then
             CHANNEL_ARGS="--channel ${{ needs.setup.outputs.channel }}"
           fi
-          ~/.cargo/bin/esp-devtool build documentation --packages=${{ matrix.packages.name }} --base-url ${{ needs.setup.outputs.base_url }} $CHANNEL_ARGS
+          ~/.cargo/bin/esp-devtool documentation --packages=${{ matrix.packages.name }} --base-url ${{ needs.setup.outputs.base_url }} $CHANNEL_ARGS
 
       # https://github.com/actions/deploy-pages/issues/303#issuecomment-1951207879
       - name: Remove problematic '.lock' files
@@ -176,7 +176,7 @@ jobs:
       - name: Create index.html
         run: |
           chmod +x docs/xtask/esp-devtool
-          docs/xtask/esp-devtool build documentation-index --base-url ${{ needs.setup.outputs.base_url }}
+          docs/xtask/esp-devtool documentation-index --base-url ${{ needs.setup.outputs.base_url }}
           rm -rf docs/xtask
 
       - if: ${{ github.event.inputs.server == 'preview' || github.event_name == 'pull_request' }}
@@ -216,7 +216,8 @@ jobs:
           components: ""
           alias: "true"
 
+      # Required for nightly rustc changes. Change back after cargo-docs-rs is released on crates.io.
       - name: Install cargo-docs-rs
-        run: cargo install cargo-docs-rs --locked
+        run: cargo install --git https://github.com/syphar/cargo-docs-rs --rev 9859937a8454699f8891167a7881c989678f40bf
       - name: Run cargo-docs-rs
         run: cd esp-hal && cargo docs-rs

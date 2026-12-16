@@ -2,11 +2,11 @@ system_clocks = { clock_tree = [
     # High-speed clock sources
     { name = "XTAL_CLK",    type = "source",  values = "40",                          output = "VALUE * 1_000_000", always_on = true },
     { name = "PLL_CLK",     type = "derived", from = "XTAL_CLK", values = "320, 480", output = "VALUE * 1_000_000", reject = "VALUE == 320_000_000 && CPU_PLL_DIV_OUT == 240_000_000" },
-    { name = "RC_FAST_CLK", type = "source",                                          output = "17_500_000" },
+    { name = "RC_FAST_CLK", type = "source",                                          output = "17_500_000", adjustable = "8_750_000..=26_250_000" },
 
     # Low-speed clocks
     { name = "XTAL32K_CLK",     type = "source",  output = "32768", cfg = "use_xtal32k" },
-    { name = "RC_SLOW_CLK",     type = "source",  output = "136_000" },
+    { name = "RC_SLOW_CLK",     type = "source",  output = "136_000", adjustable = "68_000..=204_000" },
     { name = "RC_FAST_DIV_CLK", type = "generic", output = "RC_FAST_CLK / 256" },
 
     # CPU clock source dividers
@@ -48,6 +48,12 @@ system_clocks = { clock_tree = [
         { name = "RC_SLOW", outputs = "RC_SLOW_CLK" },
         { name = "RC_FAST", outputs = "RC_FAST_DIV_CLK" },
     ] },
+    # BLE modem-sleep clock. The BTDM blob programs the source and divider.
+    { name = "BLE_LP_XTAL_CLK", type = "derived", from = "XTAL_CLK", output = "1_000_000" },
+    { name = "BLE_LP_CLK", type = "mux", variants = [
+        { name = "XTAL",     outputs = "BLE_LP_XTAL_CLK" },
+        { name = "RTC_SLOW", outputs = "RTC_SLOW_CLK" },
+    ] },
     { name = "RTC_FAST_CLK", type = "mux", variants = [
         { name = "XTAL", outputs = "XTAL_DIV_CLK" },
         { name = "RC",   outputs = "RC_FAST_CLK_DIV_N" },
@@ -75,6 +81,11 @@ system_clocks = { clock_tree = [
         { name = "XTAL32K_CLK",     outputs = "XTAL32K_CLK", cfg = "use_xtal32k" },
     ] },
 ], template_groups = [
+    { group = "TSENS", clocks = [
+        { name = "SCLK", type = "mux", variants = [
+            { name = "RC_FAST", outputs = "RC_FAST_CLK", default = true },
+        ] },
+    ] },
     { group = "MCPWM", clocks = [
         { name = "FUNCTION_CLOCK", type = "mux", wake_locking = true, variants = [
             { name = "CRYPTO_PWM_CLK", outputs = "CRYPTO_PWM_CLK", default = true }
@@ -133,6 +144,33 @@ system_clocks = { clock_tree = [
             { name = "APB",  outputs = "APB_CLK", default = true }, # PLL_F80M?
         ] },
     ] },
+    { group = "I2S",
+      presets = {
+        CLK = {
+          type = "generic",
+          wake_locking = true,
+          output = "(sclk * div_a) / (div_num * div_a + div_b)",
+          params = {
+            sclk = [
+              { name = "XTAL",     outputs = "XTAL_CLK" },
+              { name = "PLL_D2",   outputs = "PLL_D2" },
+              { name = "PLL_160M", outputs = "PLL_160M", default = true },
+            ],
+            div_num = "1 ..= 255",
+            div_a   = "1 ..= 511",
+            div_b   = "0 ..= 511",
+          },
+        },
+      },
+      clocks = [
+        { name = "TX_CLK",   preset = "CLK" },
+        { name = "RX_CLK",   preset = "CLK" },
+        { name = "MCLK_OUT", type = "mux", variants = [
+          { name = "TX", outputs = "TX_CLK" },
+          { name = "RX", outputs = "RX_CLK", default = true },
+        ] },
+      ],
+    },
 ] }
 
 peripheral_clocks = { templates = [
@@ -157,13 +195,34 @@ peripheral_clocks = { templates = [
     { name = "SdioHost", template_params = { reg_group = "en1" } },
     { name = "LcdCam", template_params = { reg_group = "en1" } },
     { name = "Uart2", template_params = { reg_group = "en1" } },
-    { name = "UsbDevice", template_params = { reg_group = "en1" }, keep_enabled = true },
+    { name = "UsbDevice", template_params = { reg_group = "en1" }, keep_enabled = "keep_usb_serial_jtag_enabled" },
     { name = "DedicatedGpio", template_params = { clk_en_register = "cpu_peri_clk_en", rst_register = "cpu_peri_rst_en" } },
+
+    { name = "RtcIoMux", keep_enabled = true, template_params = {
+        control = "crate::peripherals::SENS",
+        clk_en_register = "sar_peri_clk_gate_conf", clk_en_field = "iomux_clk_en",
+        rst_template = ""
+    } },
+    { name = "SarAdc", keep_enabled = true, template_params = {
+        control = "crate::peripherals::SENS",
+        clk_en_register = "sar_peri_clk_gate_conf", clk_en_field = "saradc_clk_en",
+        rst_template = ""
+    } },
+    { name = "RtcI2c", keep_enabled = true, template_params = {
+        control = "crate::peripherals::SENS",
+        clk_en_register = "sar_peri_clk_gate_conf", clk_en_field = "rtc_i2c_clk_en",
+        rst_register = "sar_peri_reset_conf", rst_field = "sar_rtc_i2c_reset"
+    } },
 
     #{ name = "Adc2Arb" },
     { name = "Systimer", keep_enabled = true },
     { name = "ApbSarAdc", template_params = { peripheral = "apb_saradc" } },
-    { name = "UartMem", keep_enabled = true }, # TODO: keep_enabled can be removed once esp-println needs explicit initialization
+    { name = "Tsens", template_params = {
+        control = "crate::peripherals::SENS",
+        clk_en_register = "sar_peri_clk_gate_conf", clk_en_field = "tsens_clk_en",
+        rst_register = "sar_peri_reset_conf", rst_field = "sar_tsens_reset"
+    } },
+    { name = "UartMem", keep_enabled = "keep_uart0_enabled" },
     { name = "UsbFs", template_params = { peripheral = "usb" } },
     { name = "I2s1" },
     { name = "Mcpwm1", template_params = { peripheral = "pwm1" } },
@@ -182,7 +241,7 @@ peripheral_clocks = { templates = [
     { name = "Spi2" },
     { name = "Uart1" },
     { name = "I2s0" },
-    { name = "Uart0", template_params = { peripheral = "uart" }, keep_enabled = true },
+    { name = "Uart0", template_params = { peripheral = "uart" }, keep_enabled = "keep_uart0_enabled" },
     #{ name = "Spi01" },
     #{ name = "Timers" },
     

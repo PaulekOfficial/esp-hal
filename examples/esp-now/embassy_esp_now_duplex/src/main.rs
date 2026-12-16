@@ -13,8 +13,7 @@ use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex};
 use embassy_time::{Duration, Ticker};
 use esp_alloc as _;
 use esp_backtrace as _;
-use esp_hal::{clock::CpuClock, timer::timg::TimerGroup};
-use esp_println::println;
+use esp_hal::{clock::CpuClock, ram, timer::timg::TimerGroup};
 use esp_radio::esp_now::{
     BROADCAST_ADDRESS,
     EspNowManager,
@@ -37,30 +36,31 @@ macro_rules! mk_static {
 
 #[esp_hal::main]
 async fn main(spawner: Spawner) -> ! {
-    esp_println::logger::init_logger_from_env();
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
-    esp_alloc::heap_allocator!(size: 72 * 1024);
+    esp_log::init_uart!(peripherals);
+
+    esp_alloc::heap_allocator!(#[ram(reclaimed)] size: esp_bootloader_esp_idf::RECLAIMED_MEMORY_SIZE);
+    esp_alloc::heap_allocator!(size: 36 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+    esp_rtos::start(timg0.timer0);
 
     let wifi = peripherals.WIFI;
-    let controller = mk_static!(
-        esp_radio::wifi::WifiController<'static>,
-        esp_radio::wifi::WifiController::new(wifi, Default::default()).unwrap()
-    );
+    let controller = esp_radio::wifi::WifiController::new(wifi, Default::default()).unwrap();
 
     let esp_now = controller.esp_now();
+    // For demonstration purposes - you _may_ drop the controller, you don't _have to_.
+    drop(controller);
     esp_now.set_channel(11).unwrap();
 
-    println!("esp-now version {}", esp_now.version().unwrap());
+    log::info!("esp-now version {}", esp_now.version().unwrap());
 
     let (manager, sender, receiver) = esp_now.split();
-    let manager = mk_static!(EspNowManager<'static>, manager);
+    let manager = mk_static!(EspNowManager, manager);
     let sender = mk_static!(
-        Mutex::<NoopRawMutex, EspNowSender<'static>>,
+        Mutex::<NoopRawMutex, EspNowSender>,
         Mutex::<NoopRawMutex, _>::new(sender)
     );
 
@@ -81,31 +81,31 @@ async fn main(spawner: Spawner) -> ! {
             }
         };
 
-        println!("Send hello to peer {:?}", peer.peer_address);
+        log::info!("Send hello to peer {:?}", peer.peer_address);
         let mut sender = sender.lock().await;
         let status = sender.send_async(&peer.peer_address, b"Hello Peer.").await;
-        println!("Send hello status: {:?}", status);
+        log::info!("Send hello status: {:?}", status);
     }
 }
 
 #[embassy_executor::task]
-async fn broadcaster(sender: &'static Mutex<NoopRawMutex, EspNowSender<'static>>) {
+async fn broadcaster(sender: &'static Mutex<NoopRawMutex, EspNowSender>) {
     let mut ticker = Ticker::every(Duration::from_secs(1));
     loop {
         ticker.next().await;
 
-        println!("Send Broadcast...");
+        log::info!("Send Broadcast...");
         let mut sender = sender.lock().await;
         let status = sender.send_async(&BROADCAST_ADDRESS, b"Hello.").await;
-        println!("Send broadcast status: {:?}", status);
+        log::info!("Send broadcast status: {:?}", status);
     }
 }
 
 #[embassy_executor::task]
-async fn listener(manager: &'static EspNowManager<'static>, mut receiver: EspNowReceiver<'static>) {
+async fn listener(manager: &'static EspNowManager, mut receiver: EspNowReceiver) {
     loop {
         let r = receiver.receive_async().await;
-        println!("Received {:?}", r.data());
+        log::info!("Received {:?}", r.data());
         if r.info.dst_address == BROADCAST_ADDRESS {
             if !manager.peer_exists(&r.info.src_address) {
                 manager
@@ -117,7 +117,7 @@ async fn listener(manager: &'static EspNowManager<'static>, mut receiver: EspNow
                         encrypt: false,
                     })
                     .unwrap();
-                println!("Added peer {:?}", r.info.src_address);
+                log::info!("Added peer {:?}", r.info.src_address);
             }
         }
     }

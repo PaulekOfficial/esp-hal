@@ -158,6 +158,13 @@ impl TimeDriver {
         };
     }
 
+    #[cfg(multi_core)]
+    pub(crate) fn ensure_time_slice(&mut self, cpu: Cpu, now: u64) {
+        if self.timer_queue.time_slice_target[cpu as usize] == u64::MAX {
+            self.set_time_slice(cpu, now, true);
+        }
+    }
+
     pub(crate) fn arm_next_wakeup(&mut self, now: u64) {
         let next_wakeup = self.timer_queue.next_wakeup();
 
@@ -301,6 +308,11 @@ extern "C" fn timer_tick_handler() {
             if active_cores.contains(cpu)
                 && now >= time_driver.timer_queue.time_slice_target[cpu as usize]
             {
+                // The context switch cannot preempt this handler, because it runs at the lowest
+                // interrupt priority. Clear the expired target, or this handler keeps re-arming
+                // the alarm for a time in the past, and its interrupt starves the context switch.
+                // The scheduler sets the next target when the context switch runs.
+                time_driver.set_time_slice(cpu, now, false);
                 task::trigger_scheduler(RunSchedulerOn::RunOnCore(cpu));
             }
         }

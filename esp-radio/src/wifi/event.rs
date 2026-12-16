@@ -68,7 +68,7 @@ pub enum WifiEvent {
     /// Received report of Fine-Timing-Measurement procedure.
     FineTimingMeasurementReport,
 
-    /// Station Receive-Signal-Strenght-Indicator goes below the configured threshold.
+    /// Station Receive-Signal-Strength-Indicator goes below the configured threshold.
     StationBasicServiceSetReceivedSignalStrengthIndicatorLow,
     /// Status indication of Action Transmission operation.
     ActionTransmissionStatus,
@@ -222,13 +222,105 @@ impl_wifi_event!(
     wifi_event_ap_wps_rg_pin_t
 );
 impl_wifi_event!(AccessPointWifiProtectedStatusRegistrarPushButtonConfigurationOverlap);
-impl_wifi_event!(IndividualTargetWakeTimeSetup);
-impl_wifi_event!(IndividualTargetWakeTimeTeardown);
-impl_wifi_event!(IndividualTargetWakeTimeProbe);
-impl_wifi_event!(IndividualTargetWakeTimeSuspend);
-impl_wifi_event!(TargetWakeTimeWakeup);
+#[cfg(wifi_has_wifi6)]
+impl_wifi_event!(IndividualTargetWakeTimeSetup, wifi_event_sta_itwt_setup_t);
+#[cfg(wifi_has_wifi6)]
+impl_wifi_event!(
+    IndividualTargetWakeTimeTeardown,
+    wifi_event_sta_itwt_teardown_t
+);
+#[cfg(wifi_has_wifi6)]
+impl_wifi_event!(IndividualTargetWakeTimeProbe, wifi_event_sta_itwt_probe_t);
+#[cfg(wifi_has_wifi6)]
+impl_wifi_event!(
+    IndividualTargetWakeTimeSuspend,
+    wifi_event_sta_itwt_suspend_t
+);
+#[cfg(wifi_has_wifi6)]
+impl_wifi_event!(TargetWakeTimeWakeup, wifi_event_sta_twt_wakeup_t);
 impl_wifi_event!(BroadcastTargetWakeTimeSetup);
 impl_wifi_event!(BroadcastTargetWakeTimeTeardown);
+
+#[cfg(wifi_has_wifi6)]
+impl IndividualTargetWakeTimeSetup<'_> {
+    /// Get the setup status. 1 indicates success, other values indicate failure.
+    pub fn status(&self) -> i32 {
+        self.0.status
+    }
+
+    /// Get the setup failure reason code.
+    pub fn reason(&self) -> u8 {
+        self.0.reason
+    }
+
+    /// Get the TWT service period start time.
+    pub fn target_wake_time(&self) -> u64 {
+        self.0.target_wake_time
+    }
+
+    /// Get the negotiated iTWT setup configuration.
+    pub fn config(&self) -> crate::wifi::twt::ITwtConfig {
+        crate::wifi::twt::ITwtConfig::from_raw(&self.0.config)
+    }
+}
+
+#[cfg(wifi_has_wifi6)]
+impl IndividualTargetWakeTimeTeardown<'_> {
+    /// Get the flow ID that was torn down.
+    pub fn flow_id(&self) -> u8 {
+        self.0.flow_id
+    }
+
+    /// Get the teardown status.
+    pub fn status(&self) -> crate::wifi::twt::ITwtTeardownStatus {
+        crate::wifi::twt::ITwtTeardownStatus::from_raw(self.0.status)
+    }
+}
+
+#[cfg(wifi_has_wifi6)]
+impl IndividualTargetWakeTimeProbe<'_> {
+    /// Get the probe status.
+    pub fn status(&self) -> crate::wifi::twt::ITwtProbeStatus {
+        crate::wifi::twt::ITwtProbeStatus::from_raw(self.0.status)
+    }
+
+    /// Get the failure reason code.
+    pub fn reason(&self) -> u8 {
+        self.0.reason
+    }
+}
+
+#[cfg(wifi_has_wifi6)]
+impl IndividualTargetWakeTimeSuspend<'_> {
+    /// Get the suspend status. 0 (`ESP_OK`) indicates success.
+    pub fn status(&self) -> i32 {
+        self.0.status
+    }
+
+    /// Get the bitmap of suspended flow IDs.
+    pub fn flow_id_bitmap(&self) -> u8 {
+        self.0.flow_id_bitmap
+    }
+
+    /// Get the actual suspend time for each flow ID, in milliseconds.
+    pub fn actual_suspend_time_ms(&self) -> [u32; 8] {
+        self.0.actual_suspend_time_ms
+    }
+}
+
+#[cfg(wifi_has_wifi6)]
+impl TargetWakeTimeWakeup<'_> {
+    /// Get the TWT type (individual or broadcast).
+    pub fn twt_type(&self) -> crate::wifi::twt::Kind {
+        crate::wifi::twt::Kind::from_raw(self.0.twt_type)
+    }
+
+    /// Get the flow ID.
+    pub fn flow_id(&self) -> u8 {
+        self.0.flow_id
+    }
+}
+
 impl_wifi_event!(NeighborAwarenessNetworkingStarted);
 impl_wifi_event!(NeighborAwarenessNetworkingStopped);
 impl_wifi_event!(
@@ -255,7 +347,6 @@ impl_wifi_event!(
     AccessPointCredential,
     wifi_event_sta_wps_er_success_t__bindgen_ty_1
 );
-impl_wifi_event!(FineTimingMeasurementReportEntry, wifi_ftm_report_entry_t);
 
 impl AccessPointStationConnected<'_> {
     /// Get the MAC address of the connected station.
@@ -419,43 +510,6 @@ impl StationWifiProtectedStatusEnrolleePin<'_> {
     }
 }
 
-impl FineTimingMeasurementReportEntry<'_> {
-    /// Gets the Dialog Token of the FTM frame.
-    pub fn dialog_token(&self) -> u8 {
-        self.0.dlog_token
-    }
-
-    /// Gets the Received Signal Strength Indicator (RSSI) of the FTM frame.
-    pub fn rssi(&self) -> i8 {
-        self.0.rssi
-    }
-
-    /// Gets the Round Trip Time (RTT) in picoseconds.
-    pub fn rtt(&self) -> u32 {
-        self.0.rtt
-    }
-
-    /// Gets T1: Time of departure of the FTM frame from the Responder (in picoseconds).
-    pub fn t1(&self) -> u64 {
-        self.0.t1
-    }
-
-    /// Gets T2: Time of arrival of the FTM frame at the Initiator (in picoseconds).
-    pub fn t2(&self) -> u64 {
-        self.0.t2
-    }
-
-    /// Gets T3: Time of departure of the ACK from the Initiator (in picoseconds).
-    pub fn t3(&self) -> u64 {
-        self.0.t3
-    }
-
-    /// Gets T4: Time of arrival of the ACK at the Responder (in picoseconds).
-    pub fn t4(&self) -> u64 {
-        self.0.t4
-    }
-}
-
 impl FineTimingMeasurementReport<'_> {
     /// Get the MAC address of the FTM peer.
     pub fn peer_mac(&self) -> &[u8] {
@@ -488,20 +542,55 @@ impl FineTimingMeasurementReport<'_> {
     }
 
     /// Returns an iterator over the detailed FTM report entries.
-    pub fn entries(&self) -> impl Iterator<Item = FineTimingMeasurementReportEntry<'_>> + '_ {
-        let ptr = self.0.ftm_report_data;
+    ///
+    /// Entries are copied via `esp_wifi_ftm_get_report`, which frees the
+    /// driver's report. The first fetch (including [`EventInfo`] construction)
+    /// consumes it; later calls return an empty iterator. The iterator is also
+    /// empty if there are no entries or if the driver fails to copy them.
+    pub fn entries(&self) -> impl Iterator<Item = FineTimingMeasurementReportInfo> {
+        self.load_entries().into_iter()
+    }
+
+    fn load_entries(&self) -> alloc::vec::Vec<FineTimingMeasurementReportInfo> {
         let len = self.0.ftm_report_num_entries as usize;
+        if len == 0 {
+            return alloc::vec::Vec::new();
+        }
 
-        // Return an empty slice when there are no entries.
-        let entries_slice = if ptr.is_null() || len == 0 {
-            &[]
-        } else {
-            // Otherwise, it's the slice from the data.
-            // Can we trust the C API to provide a valid pointer and length?
-            unsafe { core::slice::from_raw_parts(ptr, len) }
-        };
+        let mut buf = alloc::vec![
+            crate::sys::include::wifi_ftm_report_entry_t {
+                dlog_token: 0,
+                rssi: 0,
+                rtt: 0,
+                t1: 0,
+                t2: 0,
+                t3: 0,
+                t4: 0,
+                ppm: 0,
+            };
+            len
+        ];
 
-        entries_slice.iter().map(FineTimingMeasurementReportEntry)
+        // Frees the driver's report; a later call cannot retrieve the same entries.
+        let rc =
+            unsafe { crate::sys::include::esp_wifi_ftm_get_report(buf.as_mut_ptr(), len as u8) };
+        if rc != 0 {
+            warn!("esp_wifi_ftm_get_report failed: {}", rc);
+            return alloc::vec::Vec::new();
+        }
+
+        buf.into_iter()
+            .map(|entry| FineTimingMeasurementReportInfo {
+                dlog_token: entry.dlog_token,
+                rssi: entry.rssi,
+                rtt: entry.rtt,
+                t1: entry.t1,
+                t2: entry.t2,
+                t3: entry.t3,
+                t4: entry.t4,
+                ppm: entry.ppm,
+            })
+            .collect()
     }
 }
 
@@ -655,8 +744,8 @@ impl NeighborAwarenessNetworkingReceive<'_> {
     }
 
     /// Get Peer Service Info.
-    pub fn peer_svc_info(&self) -> &[u8; 64] {
-        &self.0.peer_svc_info
+    pub fn peer_svc_info(&self) -> &[u8] {
+        unsafe { self.0.ssi.as_slice(self.0.ssi_len as usize) }
     }
 }
 
@@ -682,8 +771,8 @@ impl NeighborDiscoveryProtocolIndication<'_> {
     }
 
     /// Get Service Specific Info.
-    pub fn svc_info(&self) -> &[u8; 64] {
-        &self.0.svc_info
+    pub fn svc_info(&self) -> &[u8] {
+        unsafe { self.0.ssi.as_slice(self.0.ssi_len as usize) }
     }
 }
 
@@ -714,8 +803,8 @@ impl NeighborDiscoveryProtocolConfirmation<'_> {
     }
 
     /// Get Service Specific Info.
-    pub fn svc_info(&self) -> &[u8; 64] {
-        &self.0.svc_info
+    pub fn svc_info(&self) -> &[u8] {
+        unsafe { self.0.ssi.as_slice(self.0.ssi_len as usize) }
     }
 }
 
@@ -761,7 +850,7 @@ impl HomeChannelChange<'_> {
 impl StationNeighborRep<'_> {
     /// Get the Neighbor Report received from the access point.
     pub fn report(&self) -> &[u8] {
-        &self.0.report[..self.0.report_len as usize]
+        unsafe { self.0.n_report.as_slice(self.0.report_len as usize) }
     }
 
     /// Get the length of report.
@@ -789,6 +878,8 @@ pub struct FineTimingMeasurementReportInfo {
     pub t3: u64,
     /// Time of arrival of ACK at FTM Responder in pSec
     pub t4: u64,
+    /// Clock frequency offset in parts per million between local and peer device
+    pub ppm: i16,
 }
 
 /// Credential info record.
@@ -953,7 +1044,7 @@ pub enum EventInfo {
         entries: Collection<FineTimingMeasurementReportInfo>,
     },
 
-    /// Station Receive-Signal-Strenght-Indicator goes below the configured threshold.
+    /// Station Receive-Signal-Strength-Indicator goes below the configured threshold.
     StationBasicServiceSetReceivedSignalStrengthIndicatorLow {
         /// RSSI value of bss
         rssi: i8,
@@ -1018,19 +1109,58 @@ pub enum EventInfo {
     AccessPointWifiProtectedStatusRegistrarPushButtonConfigurationOverlap,
 
     /// Individual Target-Wake-Time setup.
-    IndividualTargetWakeTimeSetup,
+    #[cfg(wifi_has_wifi6)]
+    IndividualTargetWakeTimeSetup {
+        /// The negotiated iTWT setup configuration.
+        config: crate::wifi::twt::ITwtConfig,
+        /// Setup status. 1 indicates success, other values indicate failure.
+        status: i32,
+        /// Setup failure reason code.
+        reason: u8,
+        /// TWT service period start time.
+        target_wake_time: u64,
+    },
 
     /// Individual Target-Wake-Time teardown.
-    IndividualTargetWakeTimeTeardown,
+    #[cfg(wifi_has_wifi6)]
+    IndividualTargetWakeTimeTeardown {
+        /// The set of flows that were torn down.
+        ///
+        /// Contains a single flow, or all flows if a "teardown all" was
+        /// requested by the station or sent by the AP.
+        flows: EnumSet<crate::wifi::twt::FlowId>,
+        /// Teardown status.
+        status: crate::wifi::twt::ITwtTeardownStatus,
+    },
 
     /// Individual Target-Wake-Time probe.
-    IndividualTargetWakeTimeProbe,
+    #[cfg(wifi_has_wifi6)]
+    IndividualTargetWakeTimeProbe {
+        /// Probe status.
+        status: crate::wifi::twt::ITwtProbeStatus,
+        /// Failure reason code.
+        reason: u8,
+    },
 
     /// Individual Target-Wake-Time suspended.
-    IndividualTargetWakeTimeSuspend,
+    #[cfg(wifi_has_wifi6)]
+    IndividualTargetWakeTimeSuspend {
+        /// Suspend status. 0 (`ESP_OK`) indicates success.
+        status: i32,
+        /// The set of suspended flow IDs.
+        suspended_flows: EnumSet<crate::wifi::twt::FlowId>,
+        /// Actual suspend time for each flow ID, in milliseconds.
+        actual_suspend_time_ms: [u32; 8],
+    },
 
-    /// Target-Wake-Wakeup event.
-    TargetWakeTimeWakeup,
+    /// Target-Wake-Time wakeup event.
+    #[cfg(wifi_has_wifi6)]
+    TargetWakeTimeWakeup {
+        /// TWT type (individual or broadcast).
+        twt_type: crate::wifi::twt::Kind,
+        /// Flow ID.
+        flow_id: crate::wifi::twt::FlowId,
+    },
 
     /// Broadcast-Target-Wake-Time setup.
     BroadcastTargetWakeTimeSetup,
@@ -1178,18 +1308,7 @@ impl EventInfo {
                     rtt_raw: ev.rtt_raw(),
                     rtt_est: ev.rtt_est(),
                     dist_est: ev.dist_est(),
-                    entries: Collection(ev
-                        .entries()
-                        .map(|entry| FineTimingMeasurementReportInfo {
-                            dlog_token: entry.dialog_token(),
-                            rssi: entry.rssi(),
-                            rtt: entry.rtt(),
-                            t1: entry.t1(),
-                            t2: entry.t2(),
-                            t3: entry.t3(),
-                            t4: entry.t4(),
-                        })
-                        .collect()),
+                    entries: Collection(ev.entries().collect()),
                 })
             }
             WifiEvent::StationBasicServiceSetReceivedSignalStrengthIndicatorLow => {
@@ -1258,20 +1377,62 @@ impl EventInfo {
             WifiEvent::AccessPointWifiProtectedStatusRegistrarPushButtonConfigurationOverlap => {
                 Some(EventInfo::AccessPointWifiProtectedStatusRegistrarPushButtonConfigurationOverlap)
             }
+            #[cfg(wifi_has_wifi6)]
             WifiEvent::IndividualTargetWakeTimeSetup => {
-                Some(EventInfo::IndividualTargetWakeTimeSetup)
+                let ev =
+                    unsafe { IndividualTargetWakeTimeSetup::from_raw_event_data(payload) };
+                Some(EventInfo::IndividualTargetWakeTimeSetup {
+                    config: ev.config(),
+                    status: ev.status(),
+                    reason: ev.reason(),
+                    target_wake_time: ev.target_wake_time(),
+                })
             }
-             WifiEvent::IndividualTargetWakeTimeTeardown => {
-                Some(EventInfo::IndividualTargetWakeTimeTeardown)
+            #[cfg(wifi_has_wifi6)]
+            WifiEvent::IndividualTargetWakeTimeTeardown => {
+                let ev =
+                    unsafe { IndividualTargetWakeTimeTeardown::from_raw_event_data(payload) };
+                Some(EventInfo::IndividualTargetWakeTimeTeardown {
+                    flows: match ev.flow_id() {
+                        // "Teardown all" (802.11-2024 9.6.24.9), may also be sent by the AP.
+                        crate::wifi::twt::FLOW_ID_ALL => EnumSet::all(),
+                        raw => EnumSet::only(crate::wifi::twt::FlowId::from_raw(raw)),
+                    },
+                    status: ev.status(),
+                })
             }
+            #[cfg(wifi_has_wifi6)]
             WifiEvent::IndividualTargetWakeTimeProbe => {
-                Some(EventInfo::IndividualTargetWakeTimeProbe)
+                let ev =
+                    unsafe { IndividualTargetWakeTimeProbe::from_raw_event_data(payload) };
+                Some(EventInfo::IndividualTargetWakeTimeProbe {
+                    status: ev.status(),
+                    reason: ev.reason(),
+                })
             }
+            #[cfg(wifi_has_wifi6)]
             WifiEvent::IndividualTargetWakeTimeSuspend => {
-                Some(EventInfo::IndividualTargetWakeTimeSuspend)
+                let ev =
+                    unsafe { IndividualTargetWakeTimeSuspend::from_raw_event_data(payload) };
+                Some(EventInfo::IndividualTargetWakeTimeSuspend {
+                    status: ev.status(),
+                    suspended_flows: EnumSet::from_repr(ev.flow_id_bitmap()),
+                    actual_suspend_time_ms: ev.actual_suspend_time_ms(),
+                })
             }
+            #[cfg(wifi_has_wifi6)]
             WifiEvent::TargetWakeTimeWakeup => {
-                Some(EventInfo::TargetWakeTimeWakeup)
+                let ev = unsafe { TargetWakeTimeWakeup::from_raw_event_data(payload) };
+                let twt_type = ev.twt_type();
+                if twt_type == crate::wifi::twt::Kind::Broadcast {
+                    // Broadcast TWT flow IDs may exceed 7. Only iTWT is supported.
+                    debug!("Ignoring broadcast TWT wakeup (flow {})", ev.flow_id());
+                    return None;
+                }
+                Some(EventInfo::TargetWakeTimeWakeup {
+                    twt_type,
+                    flow_id: crate::wifi::twt::FlowId::from_raw(ev.flow_id()),
+                })
             }
             WifiEvent::BroadcastTargetWakeTimeSetup => {
                 Some(EventInfo::BroadcastTargetWakeTimeSetup)

@@ -1,9 +1,6 @@
 # ESP32-S2 Device Metadata
 #
 # Empty [`device.driver`] tables imply `partial` support status.
-#
-# If you modify a driver support status, run `cargo update-metadata` to
-# update the table in the esp-hal README.
 
 [device]
 name   = "esp32s2"
@@ -17,6 +14,9 @@ trm    = "https://www.espressif.com/sites/default/files/documentation/esp32-s2_t
 page_size = 0x10000
 entry_num = 256
 
+[device.flash]
+support_status = { status = "partial", issue = 6757 }
+
 [device.rom]
 has_crc_le  = true
 has_md5_bsd = true
@@ -24,7 +24,6 @@ has_md5_bsd = true
 [device.soc]
 memory_map = { ranges = [
     { name = "dram", start = 0x3FFB_0000, end = 0x4000_0000 },
-    { name = "dram2_uninit", start = 0x3FFD_E000, end = 0x4000_0000 },
     { name = "irom", start = 0x4008_0000, end = 0x4080_0000 },
     { name = "drom", start = 0x3F00_0000, end = 0x3F40_0000 },
 ] }
@@ -45,12 +44,12 @@ peripherals = [
     { name = "I2C_ANA_MST" },
     { name = "I2C0", interrupts = { peri = "I2C_EXT0" }, stable = true, clock_group = "I2C" },
     { name = "I2C1", interrupts = { peri = "I2C_EXT1" }, stable = true, clock_group = "I2C" },
-    { name = "I2S0", interrupts = { peri = "I2S0" } },
+    { name = "I2S0", interrupts = { peri = "I2S0" }, clock_group = "I2S" },
     { name = "INTERRUPT_CORE0" },
     { name = "IO_MUX" },
     { name = "LEDC" },
     { name = "NRX" },
-    { name = "PCNT" },
+    { name = "PCNT", interrupts = { peri = "PCNT" } },
     { name = "PMS" },
     { name = "RMT", clock_group = "RMT" },
     { name = "RNG" },
@@ -81,11 +80,10 @@ peripherals = [
 
     { name = "ADC1", virtual = true },
     { name = "ADC2", virtual = true },
-    { name = "DAC1", virtual = true },
-    { name = "DAC2", virtual = true },
     { name = "FLASH", virtual = true },
     { name = "GPIO_DEDICATED", virtual = true },
     { name = "PSRAM", virtual = true },
+    { name = "TSENS", virtual = true, clock_group = "TSENS" },
     { name = "ULP_RISCV_CORE", virtual = true },
     { name = "FROM_CPU_INTR0", virtual = true },
     { name = "FROM_CPU_INTR1", virtual = true },
@@ -97,14 +95,18 @@ peripherals = [
 # {include clocks.toml}
 
 [device.adc]
-support_status = "partial"
+support_status = { status = "partial", issue = 6747 }
+controller = "rtc"
+line_calibration = true
+basic_calibration = true
+calibration_v1_scheme_supported = true
 instances = [
     { name = "adc1" },
     { name = "adc2" },
 ]
 
 [device.aes]
-support_status = "partial"
+support_status = { status = "partial", issue = 6748 }
 has_split_text_registers = true
 endianness_configurable = true
 dma_mode = ["ECB", "CBC", "OFB", "CTR", "CFB8", "CFB128", "GCM"]
@@ -115,15 +117,18 @@ key_length = { options = [
 ] }
 
 [device.dac]
-support_status = "partial"
-instances = [
-    { name = "dac1" },
-    { name = "dac2" },
-]
+support_status = { status = "partial", issue = 6752 }
+version = 1
+channel_count = 2
+resolution = 8
 
 [device.dma]
 support_status = "partial"
 ext_mem_configurable_block_size = true
+# With 64 B blocks, the DMA moves only the first 32 bytes of each block. With 32 B blocks, a
+# full-duplex SPI transfer with both buffers in PSRAM loses data after a transfer that used a
+# larger block. ESP-IDF uses only 16 B blocks.
+psram_max_burst = 16
 engines = [
     {
         name = "SPI_DMA",
@@ -136,7 +141,7 @@ engines = [
         ],
         channels = [
             { name = "DMA_SPI2", pac = "SPI2", interrupt = "SPI2_DMA", compatible_with = ["SPI2"] },
-            { name = "DMA_SPI3", pac = "SPI3", interrupt = "SPI3_DMA", compatible_with = ["SPI3"] },
+            { name = "DMA_SPI3", pac = "SPI3", interrupt = "SPI3_DMA", compatible_with = ["SPI3"], can_access_psram = false },
         ]
     },
     {
@@ -173,17 +178,17 @@ engines = [
 ]
 
 [device.gpio]
-support_status = "supported"
+support_status = { status = "supported", issue = 6758 }
 # {include gpio.toml}
 
 [device.dedicated_gpio]
 version = "esp32s2"
-support_status = "partial"
+support_status = { status = "partial", issue = 6753 }
 channels = [["PRO_ALONEGPIO0", "PRO_ALONEGPIO1", "PRO_ALONEGPIO2", "PRO_ALONEGPIO3", "PRO_ALONEGPIO4", "PRO_ALONEGPIO5", "PRO_ALONEGPIO6", "PRO_ALONEGPIO7"]]
 needs_initialization = true
 
 [device.i2c_master]
-support_status = "supported"
+support_status = { status = "supported", issue = 6760 }
 version = 2
 instances = [
     { name = "i2c0", sys_instance = "I2cExt0", scl = "I2CEXT0_SCL", sda = "I2CEXT0_SDA" },
@@ -207,10 +212,11 @@ support_status = "not_supported"
 version = "rtc_i2c"
 
 [device.interrupts]
-support_status = "partial"
+support_status = { status = "partial", issue = 6764 }
 status_registers = 3
 software_interrupt_count = 4
 controller = "Xtensa"
+context_switch_source = "software0"
 
 [device.rmt]
 support_status = "partial"
@@ -231,7 +237,7 @@ size_increment = 32
 memory_size_bytes = 512
 
 [device.sha]
-support_status = "partial"
+support_status = { status = "partial", issue = 6775 }
 algo = { sha1 = 0, sha224 = 1, sha256 = 2, sha384 = 3, sha512 = 4, sha512_224 = 5, sha512_256 = 6, sha512_t = 7 }
 
 [device.sdm]
@@ -242,7 +248,7 @@ channel_count = 8
 version = 2
 fifo_size = 72
 bit_order_is_bool = true
-support_status = "supported"
+support_status = { status = "supported", issue = 6776 }
 has_octal = true
 has_dma_segmented_transfer = true
 instances = [
@@ -263,7 +269,7 @@ instances = [
 ]
 
 [device.spi_slave]
-support_status = "partial"
+support_status = { status = "partial", issue = 1437 }
 instances = [
     {
         name = "spi2",
@@ -284,13 +290,13 @@ instances = [
 ]
 
 [device.timergroup]
-support_status = "partial"
+support_status = { status = "partial", issue = 6779 }
 timg_has_timer1 = true
 timg_has_divcnt_rst = false
 instances = [{ name = "timg0" }, { name = "timg1" }]
 
 [device.uart]
-support_status = "supported"
+support_status = { status = "supported", issue = 6782 }
 instances = [
     { name = "uart0", sys_instance = "Uart0", tx = "U0TXD", rx = "U0RXD", cts = "U0CTS", rts = "U0RTS" },
     { name = "uart1", sys_instance = "Uart1", tx = "U1TXD", rx = "U1RXD", cts = "U1CTS", rts = "U1RTS" },
@@ -303,6 +309,7 @@ support_status = "not_supported"
 
 [device.rgb_display] # via I2S
 support_status = "not_supported"
+output_lines = 24
 
 [device.spi_lcd] # the LCD mode of GP-SPI2
 support_status = { status = "not_supported", issue = 5374 }
@@ -322,7 +329,7 @@ trng_supported = true
 apb_cycle_wait_num = 16 # TODO
 
 [device.sleep]
-support_status = "partial"
+support_status = { status = "partial", issue = 6743 }
 light_sleep = true
 deep_sleep = true
 ext1_version = 1
@@ -357,11 +364,12 @@ wakeup_sources = {
 
 ## Crypto
 [device.hmac]
+support_status = { status = "partial", issue = 6759 }
 
 ## Interfaces
 [device.i2s]
+support_status = { status = "partial", issue = 6762 }
 version = 1
-default_clock_source = 2
 mclk_divider_bit_width = 6
 max_ws_width = 128
 instances = [
@@ -379,29 +387,54 @@ instances = [
 ]
 
 [device.ledc]
+support_status = { status = "partial", issue = 6765 }
 version = 2
 channel_count = 8
 [device.pcnt]
+instances = {
+    PCNT = {
+        sys_instance = "Pcnt",
+        interrupt = "PCNT",
+        units = [
+            { sig_ch0 = "PCNT0_SIG_CH0", sig_ch1 = "PCNT0_SIG_CH1", ctrl_ch0 = "PCNT0_CTRL_CH0", ctrl_ch1 = "PCNT0_CTRL_CH1" },
+            { sig_ch0 = "PCNT1_SIG_CH0", sig_ch1 = "PCNT1_SIG_CH1", ctrl_ch0 = "PCNT1_CTRL_CH0", ctrl_ch1 = "PCNT1_CTRL_CH1" },
+            { sig_ch0 = "PCNT2_SIG_CH0", sig_ch1 = "PCNT2_SIG_CH1", ctrl_ch0 = "PCNT2_CTRL_CH0", ctrl_ch1 = "PCNT2_CTRL_CH1" },
+            { sig_ch0 = "PCNT3_SIG_CH0", sig_ch1 = "PCNT3_SIG_CH1", ctrl_ch0 = "PCNT3_CTRL_CH0", ctrl_ch1 = "PCNT3_CTRL_CH1" },
+        ],
+    },
+}
 [device.twai]
+support_status = { status = "partial", issue = 6781 }
 [device.usb_otg]
+support_status = { status = "partial", issue = 6785 }
 fifo_depth_words = 256
+tx_fifo_count = 5
 
 ## Miscellaneous
 [device.io_mux]
+support_status = { status = "partial", issue = 6758 }
 [device.psram]
+support_status = { status = "partial", issue = 6773 }
+driver = "xtensa"
 extmem_origin = 0x3f500000
 # octal_spi = true
 
 [device.systimer]
 [device.temp_sensor]
+support_status = { status = "partial", issue = 6778 }
+register_block = "sens"
 [device.ulp_fsm]
 support_status = { status = "not_supported", issue = 376 }
 [device.ulp_riscv]
+support_status = { status = "partial", issue = 6784 }
 [device.lp_timer]
 
 ## Radio
 [device.wifi]
+support_status = { status = "partial", issue = 6788 }
 mac_version = 1
 csi_supported = true
+has_nan = true
+has_ftm = true
 
 [device.phy]

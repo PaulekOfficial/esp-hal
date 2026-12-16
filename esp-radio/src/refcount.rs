@@ -33,6 +33,44 @@ impl Refcount {
         }
     }
 
+    /// Runs `on_first` and takes the first reference if nobody holds the resource.
+    ///
+    /// Returns `Ok(false)` without changing the count if the resource is already in use.
+    #[cfg(feature = "wifi")]
+    pub fn increment_if_unused<E>(
+        &self,
+        on_first: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        loop {
+            match self
+                .0
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    return match on_first() {
+                        Ok(()) => {
+                            self.0.store(2, Ordering::Release);
+                            Ok(true)
+                        }
+                        Err(e) => {
+                            self.0.store(0, Ordering::Release);
+                            Err(e)
+                        }
+                    };
+                }
+                Err(1) => {}
+                Err(_) => return Ok(false),
+            }
+        }
+    }
+
+    /// Returns whether more than one user holds the resource.
+    #[cfg(feature = "wifi")]
+    pub fn is_shared(&self) -> bool {
+        // A single user is stored as 2, see the note on refcount 1 above.
+        self.0.load(Ordering::Acquire) > 2
+    }
+
     pub fn decrement(&self, on_last: impl FnOnce()) {
         loop {
             let op = self

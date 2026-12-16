@@ -16,10 +16,16 @@ mod tests {
     #[cfg(feature = "esp-radio-unstable")]
     #[test]
     async fn wifi_starts_with_trng_enabled(p: Peripherals) {
+        hil_test::init_logger!(p);
         let timg0: TimerGroup<'_, _> = TimerGroup::new(p.TIMG0);
-        esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
-        let _source = esp_hal::rng::TrngSource::new(p.RNG, p.ADC1);
+        let _source = esp_hal::rng::TrngSource::new(
+            p.RNG,
+            p.ADC1,
+            #[cfg(esp32)]
+            p.I2S0,
+        );
 
         let _controller = esp_radio::wifi::WifiController::new(p.WIFI, Default::default()).unwrap();
     }
@@ -29,8 +35,9 @@ mod tests {
     #[test]
     #[timeout(15)]
     async fn test_scan_doesnt_leak(p: Peripherals) {
+        hil_test::init_logger!(p);
         let timg0: TimerGroup<'_, _> = TimerGroup::new(p.TIMG0);
-        esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let mut controller =
             esp_radio::wifi::WifiController::new(p.WIFI, Default::default()).unwrap();

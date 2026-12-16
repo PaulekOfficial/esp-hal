@@ -7,17 +7,19 @@
 #[cfg_attr(esp32h2, path = "esp32h2.rs")]
 #[cfg_attr(esp32s2, path = "esp32s2.rs")]
 #[cfg_attr(esp32s3, path = "esp32s3.rs")]
+#[cfg_attr(esp32s31, path = "esp32s31.rs")]
 pub(crate) mod os_adapter_chip_specific;
 
 use core::ptr::NonNull;
 
 use allocator_api2::boxed::Box;
+use esp_hal::system::Cpu;
 use esp_sync::RawMutex;
 
 use super::event::WifiEvent;
 use crate::{
     compat::{
-        common::{str_from_c, thread_sem_get},
+        common::{str_from_c, task_core, thread_sem_get},
         malloc::{InternalMemory, calloc_internal},
     },
     sys::c_types::*,
@@ -413,7 +415,7 @@ fn common_task_create(
     param: *mut c_void,
     prio: u32,
     task_handle: *mut c_void,
-    core_id: Option<u32>,
+    core_id: u32,
 ) -> i32 {
     let task_name = unsafe { str_from_c(name as _) };
     trace!(
@@ -429,7 +431,7 @@ fn common_task_create(
             task_func,
             param,
             prio,
-            core_id,
+            Some(task_core(core_id)),
             stack_depth as usize,
         );
         *(task_handle as *mut usize) = task.as_ptr() as usize;
@@ -475,7 +477,7 @@ pub unsafe extern "C" fn task_create_pinned_to_core(
         param,
         prio,
         task_handle,
-        if core_id < 2 { Some(core_id) } else { None },
+        core_id,
     )
 }
 
@@ -506,7 +508,15 @@ pub unsafe extern "C" fn task_create(
     prio: u32,
     task_handle: *mut c_void,
 ) -> i32 {
-    common_task_create(task_func, name, stack_depth, param, prio, task_handle, None)
+    common_task_create(
+        task_func,
+        name,
+        stack_depth,
+        param,
+        prio,
+        task_handle,
+        Cpu::ProCpu as u32,
+    )
 }
 
 /// **************************************************************************
@@ -633,6 +643,11 @@ pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
 ///
 /// *************************************************************************
 pub unsafe extern "C" fn free(p: *mut c_void) {
+    #[cfg(all(modem_retention = "backup_dma", feature = "unstable"))]
+    if super::mac_bb::try_free(p) {
+        return;
+    }
+
     unsafe {
         crate::compat::malloc::free(p.cast());
     }
@@ -756,24 +771,106 @@ pub unsafe extern "C" fn dport_access_stall_other_cpu_end_wrap() {
     trace!("dport_access_stall_other_cpu_end_wrap")
 }
 /// **************************************************************************
-/// Name: wifi_apb80m_request
+/// Name: wifi_pm_sleep_lock_acquire
 ///
 /// Description:
 ///   Take Wi-Fi lock in auto-sleep
 ///
 /// *************************************************************************
-pub unsafe extern "C" fn wifi_apb80m_request() {
-    trace!("wifi_apb80m_request - no-op")
+pub unsafe extern "C" fn wifi_pm_sleep_lock_acquire() {
+    trace!("wifi_pm_sleep_lock_acquire");
+    esp_hal::if_unstable_hal! {
+        super::sleep::acquire_sleep_lock();
+    }
 }
 /// **************************************************************************
-/// Name: wifi_apb80m_release
+/// Name: wifi_pm_sleep_lock_release
 ///
 /// Description:
 ///   Release Wi-Fi lock in auto-sleep
 ///
 /// *************************************************************************
-pub unsafe extern "C" fn wifi_apb80m_release() {
-    trace!("wifi_apb80m_release - no-op")
+pub unsafe extern "C" fn wifi_pm_sleep_lock_release() {
+    trace!("wifi_pm_sleep_lock_release");
+    esp_hal::if_unstable_hal! {
+        super::sleep::release_sleep_lock();
+    }
+}
+
+#[cfg(wifi_has_wifi6)]
+pub unsafe extern "C" fn wifi_disable_ac_ax() -> bool {
+    // IDF's C6/C5/C61 wrappers return false: disabling 11ac/11ax is not supported.
+    false
+}
+
+// The retention hooks return 0 when they attach or detach the nodes, and 1 when the MAC and
+// baseband are not retained, as IDF does with CONFIG_MAC_BB_PD off.
+#[cfg(wifi_has_wifi6)]
+pub unsafe extern "C" fn wifi_bb_sleep_retention_attach() -> i32 {
+    cfg_select! {
+        feature = "unstable" => unsafe { super::mac_bb::bb_sleep_retention_attach() },
+        _ => 1,
+    }
+}
+
+#[cfg(wifi_has_wifi6)]
+pub unsafe extern "C" fn wifi_bb_sleep_retention_detach() -> i32 {
+    cfg_select! {
+        feature = "unstable" => unsafe { super::mac_bb::bb_sleep_retention_detach() },
+        _ => 1,
+    }
+}
+
+#[cfg(wifi_has_wifi6)]
+pub unsafe extern "C" fn wifi_mac_sleep_retention_attach() -> i32 {
+    cfg_select! {
+        feature = "unstable" => unsafe { super::mac_bb::mac_sleep_retention_attach() },
+        _ => 1,
+    }
+}
+
+#[cfg(wifi_has_wifi6)]
+pub unsafe extern "C" fn wifi_mac_sleep_retention_detach() -> i32 {
+    cfg_select! {
+        feature = "unstable" => unsafe { super::mac_bb::mac_sleep_retention_detach() },
+        _ => 1,
+    }
+}
+
+#[cfg(any(esp32c6, esp32c5, esp32c61, esp32s31))]
+pub unsafe extern "C" fn sleep_retention_find_link_by_id(id: c_int) -> *mut c_void {
+    cfg_select! {
+        feature = "unstable" => unsafe { super::mac_bb::sleep_retention_find_link_by_id(id) },
+        _ => todo!("sleep_retention_find_link_by_id {}", id),
+    }
+}
+
+#[cfg(any(esp32c6, esp32c5, esp32c61, esp32s31))]
+pub unsafe extern "C" fn regdma_link_set_write_wait_content(
+    link: *mut c_void,
+    value: u32,
+    mask: u32,
+) {
+    cfg_select! {
+        feature = "unstable" => unsafe {
+            super::mac_bb::regdma_link_set_write_wait_content(link, value, mask)
+        },
+        _ => todo!(
+            "regdma_link_set_write_wait_content {:?} {} {}",
+            link,
+            value,
+            mask
+        ),
+    }
+}
+
+#[cfg(esp32s31)]
+pub unsafe extern "C" fn coex_configure_preemption_end_cb(
+    _is_register: bool,
+    _cb: Option<unsafe extern "C" fn(u32) -> crate::sys::c_types::c_int>,
+) -> crate::sys::c_types::c_int {
+    // IDF's wrapper returns 0 unless software coex and BLE ISO are both on.
+    0
 }
 
 /// **************************************************************************
@@ -813,6 +910,24 @@ pub unsafe extern "C" fn phy_enable() {
     trace!("phy_enable");
     // Wi-Fi modem enable: also sets Wi-Fi RX (unlike the common-clock gate).
     esp_phy::enable_phy_with_wifi_rx();
+
+    // ESP-IDF turns off the baseband idle check (maximum 139 ms) to prevent an unexpected
+    // RXTXPANIC.
+    #[cfg(any(esp32c5, esp32c61, esp32s31))]
+    unsafe {
+        unsafe extern "C" {
+            fn set_bb_wdg(
+                busy_chk: bool,
+                srch_chk: bool,
+                max_busy: u16,
+                max_srch: u16,
+                rst_en: bool,
+                int_en: bool,
+                clr: bool,
+            );
+        }
+        set_bb_wdg(true, false, 0x18, 0xaa, false, false, false);
+    }
 }
 
 /// **************************************************************************
@@ -825,9 +940,9 @@ pub unsafe extern "C" fn phy_enable() {
 #[allow(clippy::unnecessary_cast)]
 pub unsafe extern "C" fn phy_update_country_info(country: *const c_char) -> c_int {
     unsafe {
-        // not implemented in original code
+        // FIXME
         trace!("phy_update_country_info {}", str_from_c(country.cast()));
-        -1
+        0
     }
 }
 
@@ -864,7 +979,7 @@ pub unsafe extern "C" fn wifi_reset_mac() {
 /// *************************************************************************
 pub unsafe extern "C" fn wifi_clock_enable() {
     trace!("wifi_clock_enable");
-    crate::radio_clocks::clocks_ll::enable_wifi(true);
+    crate::radio_clocks::enable_wifi(true);
 }
 
 /// **************************************************************************
@@ -882,29 +997,39 @@ pub unsafe extern "C" fn wifi_clock_enable() {
 /// *************************************************************************
 pub unsafe extern "C" fn wifi_clock_disable() {
     trace!("wifi_clock_disable");
-    crate::radio_clocks::clocks_ll::enable_wifi(false);
+    crate::radio_clocks::enable_wifi(false);
 }
 
 /// **************************************************************************
 /// Name: wifi_rtc_enable_iso
 ///
 /// Description:
-///   Don't support
+///   The blob saved the MAC and baseband, and they can lose power
 ///
 /// *************************************************************************
 pub unsafe extern "C" fn wifi_rtc_enable_iso() {
-    todo!("wifi_rtc_enable_iso")
+    cfg_select! {
+        all(modem_retention = "backup_dma", feature = "unstable") => {
+            crate::modem_power::sleep(crate::modem_power::Radio::Wifi)
+        }
+        _ => todo!("wifi_rtc_enable_iso"),
+    }
 }
 
 /// **************************************************************************
 /// Name: wifi_rtc_disable_iso
 ///
 /// Description:
-///   Don't support
+///   The blob restores the MAC and baseband, and they need power
 ///
 /// *************************************************************************
 pub unsafe extern "C" fn wifi_rtc_disable_iso() {
-    todo!("wifi_rtc_disable_iso")
+    cfg_select! {
+        all(modem_retention = "backup_dma", feature = "unstable") => {
+            crate::modem_power::wake(crate::modem_power::Radio::Wifi)
+        }
+        _ => todo!("wifi_rtc_disable_iso"),
+    }
 }
 
 /// **************************************************************************
@@ -1225,6 +1350,19 @@ pub unsafe extern "C" fn log_timestamp() -> u32 {
 ///
 /// *************************************************************************
 pub unsafe extern "C" fn malloc_internal(size: usize) -> *mut c_void {
+    // Wi-Fi has no separate allocation hook for retention, so the blob also allocates its MAC
+    // buffer here. The backup DMA reaches only part of the internal RAM, so that buffer must go to
+    // the retention memory. `malloc_retention` gives the retention memory only to an allocation of
+    // the MAC buffer size while `esp_wifi_internal_set_mac_sleep(true)` runs. It returns null for
+    // every other allocation, and the allocation then goes to the heap.
+    #[cfg(all(modem_retention = "backup_dma", feature = "unstable"))]
+    {
+        let memory = super::mac_bb::malloc_retention(size);
+        if !memory.is_null() {
+            return memory;
+        }
+    }
+
     unsafe { crate::compat::malloc::malloc_internal(size).cast() }
 }
 
@@ -1481,23 +1619,16 @@ pub unsafe extern "C" fn coex_schm_register_cb_wrapper(
 pub unsafe extern "C" fn slowclk_cal_get() -> u32 {
     trace!("slowclk_cal_get");
 
-    // TODO not hardcode this
+    // esp-hal stores the RTC slow clock period in STORE1, in microseconds, with 19 fractional
+    // bits. The Wi-Fi driver expects 12 fractional bits.
+    const RTC_CLK_CAL_FRACT: u32 = 19;
+    const WIFI_LIGHT_SLEEP_CLK_WIDTH: u32 = 12;
 
-    #[cfg(esp32s2)]
-    return 44462;
+    let period = cfg_select! {
+        esp32s31 => regs!(LP_SYS).lp_store(1).read().bits(),
+        soc_has_lp_aon => regs!(LP_AON).store1().read().bits(),
+        _ => regs!(RTC_CNTL).store1().read().bits(),
+    };
 
-    #[cfg(esp32s3)]
-    return 44462;
-
-    #[cfg(esp32c3)]
-    return 28639;
-
-    #[cfg(esp32c2)]
-    return 28639;
-
-    #[cfg(any(esp32c6, esp32h2, esp32c5, esp32c61))]
-    return 0;
-
-    #[cfg(esp32)]
-    return 28639;
+    period >> (RTC_CLK_CAL_FRACT - WIFI_LIGHT_SLEEP_CLK_WIDTH)
 }

@@ -1,34 +1,31 @@
 #[cfg_attr(riscv, path = "riscv.rs")]
 #[cfg_attr(xtensa, path = "xtensa.rs")]
 pub(crate) mod arch_specific;
+#[macro_use]
+mod list;
 
-#[cfg(feature = "esp-radio")]
-use core::ffi::c_void;
-use core::{marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
+use core::{ffi::c_void, mem::MaybeUninit, ptr::NonNull};
 
 #[cfg(feature = "alloc")]
-use allocator_api2::{
-    alloc::{Allocator, Layout},
-    boxed::Box,
-};
+use allocator_api2::boxed::Box;
 pub(crate) use arch_specific::*;
 use esp_hal::{
+    interrupt::__rtos_implementation::request_context_switch,
     system::Cpu,
     time::{Duration, Instant},
 };
 #[cfg(feature = "esp-radio")]
 use esp_radio_rtos_driver::semaphore::{SemaphoreHandle, SemaphorePtr};
+pub(crate) use list::*;
 #[cfg(feature = "rtos-trace")]
 use rtos_trace::TaskInfo;
 
-#[cfg(feature = "alloc")]
-use crate::InternalMemory;
-#[cfg(feature = "esp-radio")]
-use crate::wait_queue::WaitQueue;
 use crate::{
     SCHEDULER,
     run_queue::{Priority, RunQueue, RunSchedulerOn},
     scheduler::SchedulerState,
+    thread::{ThreadOptions, ThreadPtr},
+    wait_queue::WaitQueue,
 };
 
 pub type IdleFn = extern "C" fn() -> !;
@@ -37,6 +34,49 @@ pub(crate) extern "C" fn idle_hook() -> ! {
     loop {
         esp_hal::interrupt::wait_for_interrupt();
     }
+}
+
+/// The size of the stack that the scheduler of each CPU runs on.
+const SWITCH_STACK_SIZE: usize =
+    esp_config::esp_config_int!(usize, "ESP_RTOS_CONFIG_SWITCH_STACK_SIZE");
+
+const _: () = core::assert!(
+    SWITCH_STACK_SIZE.is_multiple_of(16),
+    "ESP_RTOS_CONFIG_SWITCH_STACK_SIZE must be a multiple of 16"
+);
+
+const SWITCH_STACK_GUARD: u32 = 0xDEED_BAAD;
+
+/// The stacks that the scheduler runs on, one for each CPU.
+///
+/// When the scheduler releases its lock, the other CPU can take the task that this CPU switched
+/// away from, and run it on its stack. The CPU therefore runs the scheduler here, and does not use
+/// the stack of that task after the scheduler selects the next task.
+#[repr(C, align(16))]
+struct SwitchStacks([[u8; SWITCH_STACK_SIZE]; Cpu::COUNT]);
+
+static mut SWITCH_STACKS: SwitchStacks = SwitchStacks([[0; SWITCH_STACK_SIZE]; Cpu::COUNT]);
+
+/// Returns the switch stack of `cpu`.
+#[cfg(xtensa)]
+fn switch_stack(cpu: Cpu) -> *mut [u8] {
+    unsafe { &raw mut SWITCH_STACKS.0[cpu as usize] }
+}
+
+/// Writes the guard word at the bottom of the switch stack of the current CPU.
+fn init_switch_stack() {
+    let bottom = unsafe { (&raw mut SWITCH_STACKS.0[Cpu::current() as usize]).cast::<u32>() };
+    unsafe { bottom.write_volatile(SWITCH_STACK_GUARD) };
+}
+
+/// Panics if the scheduler of the current CPU wrote over the guard word of its switch stack.
+#[inline(always)]
+fn check_switch_stack() {
+    let bottom = unsafe { (&raw const SWITCH_STACKS.0[Cpu::current() as usize]).cast::<u32>() };
+    assert!(
+        unsafe { bottom.read_volatile() } == SWITCH_STACK_GUARD,
+        "Switch stack overflow. Increase ESP_RTOS_CONFIG_SWITCH_STACK_SIZE."
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -49,54 +89,6 @@ pub(crate) enum TaskState {
 
 pub(crate) type TaskPtr = NonNull<Task>;
 pub(crate) type TaskListItem = Option<TaskPtr>;
-
-/// An abstraction that allows the task to contain multiple different queue pointers.
-pub(crate) trait TaskListElement: Default {
-    /// Returns the pointer to the next element in the list.
-    fn next(task: TaskPtr) -> Option<TaskPtr>;
-
-    /// Sets the pointer to the next element in the list.
-    fn set_next(task: TaskPtr, next: Option<TaskPtr>);
-
-    /// Returns whether the task is in the list. If this function returns `None`, we don't know.
-    fn is_in_queue(_task: TaskPtr) -> Option<bool> {
-        // By default we don't store this information, so we return "Don't know".
-        None
-    }
-
-    /// Marks whether the task is in the list.
-    fn mark_in_queue(_task: TaskPtr, _in_queue: bool) {}
-}
-
-macro_rules! task_list_item {
-    ($struct:ident, $field:ident $(, $in_queue_field:ident)?) => {
-        #[derive(Default)]
-        pub(crate) struct $struct;
-        impl TaskListElement for $struct {
-            fn next(task: TaskPtr) -> Option<TaskPtr> {
-                unsafe { task.as_ref().$field }
-            }
-
-            fn set_next(mut task: TaskPtr, next: Option<TaskPtr>) {
-                unsafe {
-                    task.as_mut().$field = next;
-                }
-            }
-
-            $(
-                fn is_in_queue(task: TaskPtr) -> Option<bool> {
-                    Some(unsafe { task.as_ref().$in_queue_field })
-                }
-
-                fn mark_in_queue(mut task: TaskPtr, in_queue: bool) {
-                    unsafe {
-                        task.as_mut().$in_queue_field = in_queue;
-                    }
-                }
-            )?
-        }
-    };
-}
 
 task_list_item!(
     TaskReadyQueueElement,
@@ -130,7 +122,7 @@ impl TaskExt for TaskPtr {
     #[cfg(feature = "rtos-trace")]
     fn rtos_trace_info(self, run_queue: &mut RunQueue) -> TaskInfo {
         TaskInfo {
-            name: "<todo>",
+            name: unsafe { self.as_ref().name.unwrap_or("<unnamed>") },
             priority: self.priority(run_queue).get() as u32,
             stack_base: unsafe { self.as_ref().stack.addr() },
             stack_size: unsafe { self.as_ref().stack.len() },
@@ -156,161 +148,6 @@ impl TaskExt for TaskPtr {
         }
 
         unsafe { self.as_mut().state = state };
-    }
-}
-
-/// A singly linked list of tasks.
-///
-/// Use this where you don't care about the order of list elements.
-///
-/// The `E` type parameter is used to access the data in the task object that belongs to this list.
-#[derive(Default)]
-pub(crate) struct TaskList<E> {
-    head: Option<TaskPtr>,
-    _item: PhantomData<E>,
-}
-
-impl<E: TaskListElement> TaskList<E> {
-    pub const fn new() -> Self {
-        Self {
-            head: None,
-            _item: PhantomData,
-        }
-    }
-
-    pub fn push(&mut self, task: TaskPtr) {
-        if E::is_in_queue(task) == Some(true) {
-            return;
-        }
-        E::mark_in_queue(task, true);
-
-        debug_assert!(E::next(task).is_none());
-        E::set_next(task, self.head);
-        self.head = Some(task);
-    }
-
-    pub fn pop(&mut self) -> Option<TaskPtr> {
-        let popped = self.head.take();
-
-        if let Some(task) = popped {
-            self.head = E::next(task);
-            E::set_next(task, None);
-            E::mark_in_queue(task, false);
-        }
-
-        popped
-    }
-
-    #[cfg(feature = "esp-radio")]
-    pub fn remove(&mut self, task: TaskPtr) {
-        if E::is_in_queue(task) == Some(false) {
-            return;
-        }
-
-        // TODO: maybe this (and TaskQueue::remove) may prove too expensive.
-        let mut list = core::mem::take(self);
-        while let Some(popped) = list.pop() {
-            if popped != task {
-                self.push(popped);
-            } else {
-                E::mark_in_queue(task, false);
-            }
-        }
-    }
-
-    #[cfg(feature = "rtos-trace")]
-    pub fn iter(&self) -> impl Iterator<Item = TaskPtr> {
-        let mut current = self.head;
-        core::iter::from_fn(move || {
-            let task = current?;
-            current = E::next(task);
-            Some(task)
-        })
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.head.is_none()
-    }
-}
-
-/// A singly linked queue of tasks.
-///
-/// Use this where you care about the order of list elements. Elements are popped from the front,
-/// and pushed to the back.
-///
-/// The `E` type parameter is used to access the data in the task object that belongs to this list.
-#[derive(Default)]
-pub(crate) struct TaskQueue<E> {
-    head: Option<TaskPtr>,
-    tail: Option<TaskPtr>,
-    _item: PhantomData<E>,
-}
-
-impl<E: TaskListElement> TaskQueue<E> {
-    pub const fn new() -> Self {
-        Self {
-            head: None,
-            tail: None,
-            _item: PhantomData,
-        }
-    }
-
-    pub fn push(&mut self, task: TaskPtr) {
-        if E::is_in_queue(task) == Some(true) {
-            return;
-        }
-        E::mark_in_queue(task, true);
-
-        debug_assert!(E::next(task).is_none());
-        if let Some(tail) = self.tail {
-            E::set_next(tail, Some(task));
-        } else {
-            self.head = Some(task);
-        }
-        self.tail = Some(task);
-    }
-
-    pub fn pop(&mut self) -> Option<TaskPtr> {
-        let popped = self.head.take();
-
-        if let Some(task) = popped {
-            self.head = E::next(task);
-            E::set_next(task, None);
-            if self.head.is_none() {
-                self.tail = None;
-            }
-            E::mark_in_queue(task, false);
-        }
-
-        popped
-    }
-
-    pub fn pop_if(&mut self, cond: impl Fn(&Task) -> bool) -> Option<TaskPtr> {
-        let mut popped = None;
-
-        let mut list = core::mem::take(self);
-        while let Some(task) = list.pop() {
-            if popped.is_none() && cond(unsafe { task.as_ref() }) {
-                E::mark_in_queue(task, false);
-                popped = Some(task);
-            } else {
-                self.push(task);
-            }
-        }
-
-        popped
-    }
-
-    pub fn remove(&mut self, task: TaskPtr) {
-        if E::is_in_queue(task) == Some(false) {
-            return;
-        }
-
-        _ = self.pop_if(|t| NonNull::from(t) == task);
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.head.is_none()
     }
 }
 
@@ -349,6 +186,8 @@ pub(crate) struct Task {
 
     pub thread_local: ThreadLocalData,
 
+    pub name: Option<&'static str>,
+
     pub state: TaskState,
     pub stack: *mut [MaybeUninit<u32>],
 
@@ -369,7 +208,6 @@ pub(crate) struct Task {
     pub timer_queued: bool,
 
     /// The current wait queue this task is in.
-    #[cfg(feature = "esp-radio")]
     pub(crate) current_wait_queue: Option<NonNull<WaitQueue>>,
 
     // Lists a task can be in:
@@ -385,9 +223,9 @@ pub(crate) struct Task {
     /// The list of tasks scheduled for deletion
     pub delete_list_item: TaskListItem,
 
-    /// Whether the task was allocated on the heap.
-    #[cfg(feature = "alloc")]
-    pub(crate) heap_allocated: bool,
+    /// The memory block this task lives in, for tasks that were not statically allocated by the
+    /// scheduler. The main tasks have no such block.
+    pub(crate) thread: Option<ThreadPtr>,
 }
 
 pub(crate) trait ContextExt {
@@ -430,75 +268,48 @@ impl ContextExt for CpuContext {
     }
 }
 
-#[cfg(feature = "esp-radio")]
 extern "C" fn task_wrapper(task_fn: extern "C" fn(*mut c_void), param: *mut c_void) {
     task_fn(param);
     schedule_task_deletion(None);
 }
 
 impl Task {
-    #[cfg(feature = "esp-radio")]
+    /// Creates a task that runs `entry(param)` on a caller-provided stack.
+    ///
+    /// The stack guard is placed at the low end of `stack`, so the region must be larger than the
+    /// stack guard offset. `thread` is the memory block the task lives in.
     pub(crate) fn new(
-        name: &str,
-        task_fn: extern "C" fn(*mut c_void),
+        options: &ThreadOptions,
+        entry: extern "C" fn(*mut c_void),
         param: *mut c_void,
-        task_stack_size: usize,
-        priority: usize,
-        pinned_to: Option<Cpu>,
+        stack: *mut [MaybeUninit<u32>],
+        thread: ThreadPtr,
     ) -> Self {
         debug!(
-            "task_create {} {:?}({:?}) stack_size = {} priority = {} pinned_to = {:?}",
-            name, task_fn, param, task_stack_size, priority, pinned_to
+            "task_create {:?} {:?}({:?}) stack = {:?} priority = {} pinned_to = {:?}",
+            options.name, entry, param, stack, options.priority, options.pinned_to
         );
-
-        // Make sure the stack guard doesn't eat into the stack size.
-        let extra_stack = if cfg!(any(hw_task_overflow_detection, sw_task_overflow_detection)) {
-            4 + esp_config::esp_config_int!(usize, "ESP_HAL_CONFIG_STACK_GUARD_OFFSET")
-        } else {
-            0
-        };
-
-        #[cfg(debug_build)]
-        // This is a lot, but debug builds fail in different ways without.
-        let extra_stack = extra_stack.max(6 * 1024);
-
-        let task_stack_size = task_stack_size + extra_stack;
-
-        // Make sure stack size is also aligned to 16 bytes.
-        const MIN_STACK_ALIGNMENT: usize = 16;
-        let task_stack_size = (task_stack_size & !(MIN_STACK_ALIGNMENT - 1)) + MIN_STACK_ALIGNMENT;
-
-        let stack = unwrap!(
-            Layout::from_size_align(task_stack_size, MIN_STACK_ALIGNMENT)
-                .ok()
-                .and_then(|layout| InternalMemory.allocate(layout).ok()),
-            "Failed to allocate stack",
-        )
-        .as_ptr();
-
-        let stack_bottom = stack.cast::<MaybeUninit<u32>>();
-        let stack_len_bytes = stack.len();
 
         let stack_guard_offset =
             esp_config::esp_config_int!(usize, "ESP_HAL_CONFIG_STACK_GUARD_OFFSET");
 
-        let stack_words = core::ptr::slice_from_raw_parts_mut(stack_bottom, stack_len_bytes / 4);
-        let stack_top = unsafe { stack_bottom.add(stack_words.len()).cast() };
+        let stack_bottom = stack.cast::<MaybeUninit<u32>>();
+        let stack_top = unsafe { stack_bottom.add(stack.len()).cast() };
 
         let mut task = Task {
-            cpu_context: new_task_context(task_fn, param, stack_top),
+            cpu_context: new_task_context(entry, param, stack_top),
             thread_local: ThreadLocalData::new(),
+            name: options.name,
             state: TaskState::Ready,
-            stack: stack_words,
+            stack,
             #[cfg(any(hw_task_overflow_detection, sw_task_overflow_detection))]
-            stack_guard: stack_words.cast(),
+            stack_guard: stack.cast(),
             #[cfg(sw_task_overflow_detection)]
             stack_guard_value: 0,
-            #[cfg(feature = "esp-radio")]
             current_wait_queue: None,
-            priority: Priority::new(priority),
+            priority: Priority::new(options.priority),
             #[cfg(multi_core)]
-            pinned_to,
+            pinned_to: options.pinned_to,
 
             wakeup_at: 0,
             timer_queued: false,
@@ -509,8 +320,7 @@ impl Task {
             timer_queue_item: TaskListItem::None,
             delete_list_item: TaskListItem::None,
 
-            #[cfg(feature = "alloc")]
-            heap_allocated: false,
+            thread: Some(thread),
         };
 
         task.set_up_stack_guard(stack_guard_offset, 0xDEED_BAAD);
@@ -578,21 +388,6 @@ impl Task {
         #[cfg(hw_task_overflow_detection)]
         unsafe {
             esp_hal::debugger::set_stack_watchpoint(self.stack_guard as usize);
-        }
-    }
-}
-
-impl Drop for Task {
-    fn drop(&mut self) {
-        debug!("Dropping task: {:?}", self as *mut Task);
-
-        #[cfg(feature = "alloc")]
-        if self.heap_allocated {
-            let layout = unwrap!(
-                Layout::from_size_align(self.stack.len() * 4, 16).ok(),
-                "Cannot compute Layout for stack"
-            );
-            unsafe { InternalMemory.deallocate(unwrap!(NonNull::new(self.stack.cast())), layout) };
         }
     }
 }
@@ -668,6 +463,13 @@ impl CurrentThreadHandle {
         }
     }
 
+    /// Returns the name of the current thread.
+    ///
+    /// The main threads and the threads created by `esp-radio` have no name.
+    pub fn name(self) -> Option<&'static str> {
+        unsafe { self.task.as_ref().name }
+    }
+
     /// Delays the current task for the specified duration.
     pub fn delay(self, duration: Duration) {
         self.delay_until(Instant::now() + duration);
@@ -694,7 +496,6 @@ impl CurrentThreadHandle {
     }
 }
 
-#[cfg(feature = "esp-radio")]
 pub(super) fn schedule_task_deletion(task: Option<NonNull<Task>>) {
     trace!("schedule_task_deletion {:?}", task);
     if SCHEDULER.with(|scheduler| scheduler.schedule_task_deletion(task)) {
@@ -707,30 +508,30 @@ pub(super) fn schedule_task_deletion(task: Option<NonNull<Task>>) {
 pub(crate) fn trigger_scheduler(run_scheduler: RunSchedulerOn) {
     match run_scheduler {
         RunSchedulerOn::DontRun => {}
-        RunSchedulerOn::RunOnCore(_core) => {
-            cfg_select! {
-                multi_core => {
-                    if _core == Cpu::current() {
-                        yield_task()
-                    } else {
-                        schedule_other_core()
-                    }
-                }
-                _ => yield_task(),
-            }
-        }
+        RunSchedulerOn::RunOnCore(core) => request_context_switch(core),
     }
 }
 
+/// Asks the other CPU to run its context-switch handler.
 #[inline]
 #[cfg(multi_core)]
 pub(crate) fn schedule_other_core() {
-    use esp_hal::{
-        interrupt::software::SoftwareInterrupt,
-        peripherals::{FROM_CPU_INTR0, FROM_CPU_INTR1},
+    let other = match Cpu::current() {
+        Cpu::ProCpu => Cpu::AppCpu,
+        Cpu::AppCpu => Cpu::ProCpu,
     };
-    match Cpu::current() {
-        Cpu::ProCpu => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR1::steal() }).raise(),
-        Cpu::AppCpu => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR0::steal() }).raise(),
+    request_context_switch(other);
+}
+
+/// Asks the current CPU to run its context-switch handler.
+#[inline]
+pub(crate) fn yield_task() {
+    #[cfg(feature = "rtos-trace")]
+    {
+        use crate::TraceEvents;
+
+        rtos_trace::trace::marker_begin(TraceEvents::YieldTask as u32);
+        rtos_trace::trace::marker_end(TraceEvents::YieldTask as u32);
     }
+    request_context_switch(Cpu::current())
 }

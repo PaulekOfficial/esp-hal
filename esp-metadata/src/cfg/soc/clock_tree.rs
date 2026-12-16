@@ -27,6 +27,9 @@
 //!     - This is useful for quickly entering/skipping light sleep in auto-lightsleep mode.
 //! - request/release functions that update the reference counts and the bitmap
 //! - A way to access output frequency values. Ideally, cached.
+//! - For a node marked `early_init = "<cfg>"`: functions that start the node before `main`, under
+//!   that cfg. They call `configure_<node>_early_impl` and `enable_<node>_early_impl`, which
+//!   esp-hal implements.
 
 // TODO: some clock sources don't _really_ need refcount. This needs analysis to see which nodes can
 //       be simplified. (Probably the ones that only have one user, or those that are always on).
@@ -75,6 +78,54 @@ pub(crate) fn rustc_cfg_attr(cfg: Option<&str>) -> TokenStream {
     quote! { #[cfg(#cfg)] }
 }
 
+/// The `early_init` property of a clock node. It is `false`, `true`, or the name of the cfg under
+/// which the node's early functions exist.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum EarlyInit {
+    Bool(bool),
+    Cfg(String),
+}
+
+impl Default for EarlyInit {
+    fn default() -> Self {
+        Self::Bool(false)
+    }
+}
+
+impl EarlyInit {
+    /// Returns whether the node has early functions in some build.
+    pub(crate) fn is_set(&self) -> bool {
+        *self != Self::Bool(false)
+    }
+
+    /// Returns whether the early functions of `self` exist in every build that has those of
+    /// `user`.
+    pub(crate) fn covers(&self, user: &EarlyInit) -> bool {
+        *self == Self::Bool(true) || self == user
+    }
+
+    /// Returns `#[cfg(<name>)]`, or nothing for `true`.
+    pub(crate) fn cfg_attr(&self) -> TokenStream {
+        match self {
+            Self::Cfg(cfg) => {
+                let cfg = format_ident!("{}", cfg);
+                quote! { #[cfg(#cfg)] }
+            }
+            Self::Bool(_) => quote! {},
+        }
+    }
+}
+
+impl std::fmt::Display for EarlyInit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bool(value) => write!(f, "{value}"),
+            Self::Cfg(cfg) => write!(f, "\"{cfg}\""),
+        }
+    }
+}
+
 /// Returns the name of the config type generated for a node.
 ///
 /// `group` is the template group the node belongs to, or an empty string for standalone nodes.
@@ -98,9 +149,40 @@ pub(crate) struct Function {
     pub implementation: TokenStream,
 }
 
+/// One arm of a [`RootSource::Selector`].
+pub(crate) struct RootSourceArm {
+    /// The `#[cfg(...)]` of the selected option, if it has one.
+    pub cfg_attr: TokenStream,
+    /// The configuration value that selects this arm.
+    pub pattern: TokenStream,
+    /// The name of the node this arm selects.
+    pub upstream: String,
+}
+
+/// How a clock tree node reaches the clock source it runs on.
+pub(crate) enum RootSource {
+    /// The node is a clock source.
+    Itself,
+
+    /// The node always runs on the output of one other node.
+    PassThrough(String),
+
+    /// The node's configuration selects which other node it runs on.
+    Selector {
+        /// The value to match, with the node's configuration in scope as `config`.
+        subject: TokenStream,
+        arms: Vec<RootSourceArm>,
+    },
+
+    /// The node cannot answer.
+    Unknown,
+}
+
 pub(crate) enum SourceFrequencySignature {
     Skip,
     Parameterless(TokenStream),
+    /// Same signature and result as the node's `config_frequency` function.
+    SameAsConfig,
     Selector {
         param_type: TokenStream,
         param_name: Ident,
@@ -119,6 +201,7 @@ pub(crate) struct ClockNodeFunctions {
 
     pub frequency: Function,
     pub source_frequency: Function,
+    pub early_init: TokenStream,
     pub hal_functions: Vec<TokenStream>,
 }
 
@@ -142,6 +225,8 @@ impl ClockNodeFunctions {
         let release_impl = wrap(&self.release.implementation);
         let frequency_impl = wrap(&self.frequency.implementation);
         let source_frequency_impl = wrap(&self.source_frequency.implementation);
+        // Each early function has its own cfg attributes.
+        let early_init = &self.early_init;
 
         quote! {
             #apply_impl
@@ -150,6 +235,7 @@ impl ClockNodeFunctions {
             #release_impl
             #frequency_impl
             #source_frequency_impl
+            #early_init
         }
     }
 }
@@ -459,6 +545,12 @@ pub(crate) trait ClockTreeNodeType: Any {
         Bounds::UNKNOWN
     }
 
+    /// Returns the range (`min`, `max`) that the node's frequency can be adjusted to at runtime,
+    /// or `None` if the node is not adjustable.
+    fn adjustable_range(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Returns which clock nodes' configurations are affected when this node is configured.
     // TODO: pass instance to apply template naming scheme to returned clocks
     // (e.g. FUNCTION_CLOCK -> UART0_FUNCTION_CLOCK)
@@ -474,11 +566,49 @@ pub(crate) trait ClockTreeNodeType: Any {
         vec![]
     }
 
+    /// Returns how the node reaches the clock source it runs on.
+    ///
+    /// Sleep code needs this to keep a clock running through a sleep: it asks a node for the source
+    /// it currently runs on, and keeps that source powered. The default implementation has no
+    /// answer, which leaves the node without a getter.
+    fn root_source(
+        &self,
+        _instance: &ClockTreeNodeInstance,
+        _tree: &ProcessedClockData,
+    ) -> RootSource {
+        RootSource::Unknown
+    }
+
     fn always_on(&self) -> bool {
+        false
+    }
+    /// Returns `true` if an `always_on` node counts its consumers.
+    fn refcounted(&self) -> bool {
         false
     }
     fn wake_locking(&self) -> bool {
         false
+    }
+    /// Returns the node's `early_init` property, see [`ClockTreeNodeType::early_init_functions`].
+    fn early_init(&self) -> EarlyInit {
+        EarlyInit::default()
+    }
+    /// Returns `true` if the node's `early_init` functions include `request_<node>_early`, so that
+    /// another `early_init` node can start it as its source.
+    fn has_early_request(&self) -> bool {
+        false
+    }
+    /// Generates the node's `early_init` functions. Only sources, derived sources, and
+    /// multiplexers support them.
+    fn early_init_functions(
+        &self,
+        instance: &ClockTreeNodeInstance,
+        _tree: &ProcessedClockData,
+    ) -> Result<TokenStream> {
+        anyhow::bail!(
+            "Clock node `{}`: `early_init` is not supported on this node type",
+            instance.name_str()
+        )
     }
     fn validate_source_data(
         &self,
@@ -521,6 +651,21 @@ pub(crate) trait ClockTreeNodeType: Any {
 
     fn has_configures(&self) -> bool {
         false
+    }
+
+    /// Returns the release of `selector`. The group runs it after the exit.
+    ///
+    /// `None` means that the node keeps its source.
+    fn update_group_release(
+        &self,
+        instance: &ClockTreeNodeInstance,
+        _tree: &ProcessedClockData,
+        _selector: TokenStream,
+    ) -> Result<Option<TokenStream>> {
+        anyhow::bail!(
+            "Clock node `{}`: this node type can not be in an update group",
+            instance.name_str()
+        )
     }
 
     fn node_source_frequency_impl(
@@ -576,7 +721,15 @@ pub(crate) trait ClockTreeNodeType: Any {
     ///
     /// `group` is the name of the template group the node belongs to, or an empty string for
     /// standalone nodes. It is needed to reconstruct the names of the generated config types.
-    fn property_macro_branches(&self, _path: &str, _group: &str) -> TokenStream {
+    ///
+    /// `config_type_stem` is the clock name used in the generated config type (`PARL_IO` + `CLK` →
+    /// `ParlIoClkConfig`). For a preset instantiation this is the preset name, not the node name.
+    fn property_macro_branches(
+        &self,
+        _path: &str,
+        _group: &str,
+        _config_type_stem: &str,
+    ) -> TokenStream {
         quote! {}
     }
 
@@ -631,12 +784,52 @@ impl ClockTreeItem {
         }
     }
 
-    pub(crate) fn property_macro_branches(&self, path: &str, group: &str) -> TokenStream {
+    pub(crate) fn property_macro_branches(
+        &self,
+        path: &str,
+        group: &str,
+        config_type_stem: &str,
+    ) -> TokenStream {
         match self {
-            ClockTreeItem::Multiplexer(mux) => mux.property_macro_branches(path, group),
-            ClockTreeItem::Source(src) => src.property_macro_branches(path, group),
-            ClockTreeItem::Generic(div) => div.property_macro_branches(path, group),
-            ClockTreeItem::Derived(drv) => drv.property_macro_branches(path, group),
+            ClockTreeItem::Multiplexer(mux) => {
+                mux.property_macro_branches(path, group, config_type_stem)
+            }
+            ClockTreeItem::Source(src) => {
+                src.property_macro_branches(path, group, config_type_stem)
+            }
+            ClockTreeItem::Generic(div) => {
+                div.property_macro_branches(path, group, config_type_stem)
+            }
+            ClockTreeItem::Derived(drv) => {
+                drv.property_macro_branches(path, group, config_type_stem)
+            }
+        }
+    }
+
+    pub(crate) fn set_name(&mut self, name: String) {
+        match self {
+            ClockTreeItem::Multiplexer(mux) => mux.name = name,
+            ClockTreeItem::Source(src) => src.name = name,
+            ClockTreeItem::Generic(div) => div.name = name,
+            ClockTreeItem::Derived(drv) => drv.source_options.name = name,
+        }
+    }
+
+    pub(crate) fn set_wake_locking(&mut self, wake_locking: bool) {
+        match self {
+            ClockTreeItem::Multiplexer(mux) => mux.set_wake_locking(wake_locking),
+            ClockTreeItem::Source(src) => src.set_wake_locking(wake_locking),
+            ClockTreeItem::Generic(div) => div.set_wake_locking(wake_locking),
+            ClockTreeItem::Derived(drv) => drv.source_options.set_wake_locking(wake_locking),
+        }
+    }
+
+    pub(crate) fn set_always_on(&mut self, always_on: bool) {
+        match self {
+            ClockTreeItem::Multiplexer(mux) => mux.set_always_on(always_on),
+            ClockTreeItem::Source(src) => src.set_always_on(always_on),
+            ClockTreeItem::Generic(div) => div.set_always_on(always_on),
+            ClockTreeItem::Derived(drv) => drv.source_options.set_always_on(always_on),
         }
     }
 }

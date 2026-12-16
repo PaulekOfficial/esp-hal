@@ -2,11 +2,11 @@ system_clocks = { clock_tree = [
     # High-speed clock sources
     { name = "XTAL_CLK",    type = "source",  values = "40",                          output = "VALUE * 1_000_000", always_on = true },
     { name = "PLL_CLK",     type = "derived", from = "XTAL_CLK", values = "320, 480", output = "VALUE * 1_000_000" },
-    { name = "RC_FAST_CLK", type = "source",                                          output = "17_500_000" },
+    { name = "RC_FAST_CLK", type = "source",                                          output = "17_500_000", adjustable = "8_750_000..=26_250_000" },
 
     # Low-speed clocks
     { name = "XTAL32K_CLK",     type = "source",  output = "32768", cfg = "use_xtal32k" },
-    { name = "RC_SLOW_CLK",     type = "source",  output = "136_000" },
+    { name = "RC_SLOW_CLK",     type = "source",  output = "136_000", adjustable = "68_000..=204_000" },
     { name = "RC_FAST_DIV_CLK", type = "generic", output = "RC_FAST_CLK / 256" },
 
     # CPU clock source dividers
@@ -46,6 +46,12 @@ system_clocks = { clock_tree = [
         { name = "XTAL32K", outputs = "XTAL32K_CLK", cfg = "use_xtal32k" },
         { name = "RC_SLOW", outputs = "RC_SLOW_CLK" },
         { name = "RC_FAST", outputs = "RC_FAST_DIV_CLK" },
+    ] },
+    # BLE modem-sleep clock. The BTDM blob programs the source and divider.
+    { name = "BLE_LP_XTAL_CLK", type = "derived", from = "XTAL_CLK", output = "1_000_000" },
+    { name = "BLE_LP_CLK", type = "mux", variants = [
+        { name = "XTAL",     outputs = "BLE_LP_XTAL_CLK" },
+        { name = "RTC_SLOW", outputs = "RTC_SLOW_CLK" },
     ] },
     { name = "RTC_FAST_CLK", type = "mux", variants = [
         { name = "XTAL", outputs = "XTAL_DIV_CLK" },
@@ -108,12 +114,47 @@ system_clocks = { clock_tree = [
             { name = "RC_FAST", outputs = "RC_FAST_CLK" },
         ], div_num = "0 .. 0x100" } },
     ] },
+    { group = "TSENS", clocks = [
+        { name = "SCLK", type = "mux", variants = [
+            { name = "RC_FAST", outputs = "RC_FAST_CLK" },
+            { name = "XTAL",    outputs = "XTAL_CLK", default = true },
+        ] },
+    ] },
     { group = "SPI", clocks = [
         { name = "FUNCTION_CLOCK", type = "mux", wake_locking = true, variants = [
             { name = "XTAL",    outputs = "XTAL_CLK" },
             { name = "PLL_80M", outputs = "PLL_80M", default = true },
         ] },
     ] },
+    { group = "ADC", clocks = [
+        { name = "FUNCTION_CLOCK", type = "generic", output = "APB_CLK" },
+    ] },
+    { group = "I2S",
+      presets = {
+        CLK = {
+          type = "generic",
+          wake_locking = true,
+          output = "(sclk * div_a) / (div_num * div_a + div_b)",
+          params = {
+            sclk = [
+              { name = "XTAL",     outputs = "XTAL_CLK" },
+              { name = "PLL_160M", outputs = "PLL_160M", default = true },
+            ],
+            div_num = "1 ..= 255",
+            div_a   = "1 ..= 511",
+            div_b   = "0 ..= 511",
+          },
+        },
+      },
+      clocks = [
+        { name = "TX_CLK",   preset = "CLK" },
+        { name = "RX_CLK",   preset = "CLK" },
+        { name = "MCLK_OUT", type = "mux", variants = [
+          { name = "TX", outputs = "TX_CLK" },
+          { name = "RX", outputs = "RX_CLK", default = true },
+        ] },
+      ],
+    },
 ] }
 
 peripheral_clocks = { templates = [
@@ -141,8 +182,8 @@ peripheral_clocks = { templates = [
     { name = "Systimer", keep_enabled = true },
     { name = "ApbSarAdc", template_params = { peripheral = "apb_saradc" } },
     #{ name = "Spi3Dma" },
-    { name = "UartMem", keep_enabled = true }, # TODO: keep_enabled can be removed once esp-println needs explicit initialization
-    { name = "UsbDevice", keep_enabled = true },
+    { name = "UartMem", keep_enabled = "keep_uart0_enabled" },
+    { name = "UsbDevice", keep_enabled = "keep_usb_serial_jtag_enabled" },
     { name = "I2s0" },
     { name = "Twai0", template_params = { peripheral = "twai" } },
     { name = "Timg1", template_params = { peripheral = "timergroup1" } },
@@ -154,7 +195,7 @@ peripheral_clocks = { templates = [
     { name = "I2cExt0" },
     { name = "Spi2" },
     { name = "Uart1" },
-    { name = "Uart0", template_params = { peripheral = "uart" }, keep_enabled = true },
+    { name = "Uart0", template_params = { peripheral = "uart" }, keep_enabled = "keep_uart0_enabled" },
     #{ name = "Spi01" },
     
     # Radio clocks not modeled here.

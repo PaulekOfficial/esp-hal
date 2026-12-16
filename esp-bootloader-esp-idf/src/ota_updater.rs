@@ -1,13 +1,15 @@
 //! # A more convenient way to access Over The Air Updates (OTA) functionality.
+//!
+//! Application rollback requirements are documented on [`crate::ota::OtaImageState`].
 
 use crate::{
     ota::OtaImageState,
-    partitions::{AppPartitionSubType, Error, FlashRegion, FlashStorage, PartitionTable},
+    partitions::{AppPartitionSubType, AutoFlashRegion, Error, FlashStorage, PartitionTable},
 };
 
-/// This can be used as more convenient - yet less flexible, way to do OTA updates.
+/// Provides a more convenient, but less flexible, way to do OTA updates.
 ///
-/// If you need lower level access see [crate::ota::Ota]
+/// For lower-level access, see [crate::ota::Ota].
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct OtaUpdater<'a, 'd> {
@@ -17,7 +19,7 @@ pub struct OtaUpdater<'a, 'd> {
 }
 
 impl<'a, 'd> OtaUpdater<'a, 'd> {
-    /// Create a new instance of [OtaUpdater].
+    /// Creates a new instance of [OtaUpdater].
     ///
     /// # Errors
     /// [Error::Invalid] if no OTA data partition or less than two OTA app partition were found.
@@ -31,10 +33,7 @@ impl<'a, 'd> OtaUpdater<'a, 'd> {
         let mut has_ota_data = false;
         for part in pt.iter() {
             match part.partition_type() {
-                crate::partitions::PartitionType::App(subtype)
-                    if subtype != crate::partitions::AppPartitionSubType::Factory
-                        && subtype != crate::partitions::AppPartitionSubType::Test =>
-                {
+                crate::partitions::PartitionType::App(subtype) if subtype.is_ota() => {
                     ota_count += 1;
                 }
                 crate::partitions::PartitionType::Data(
@@ -72,7 +71,7 @@ impl<'a, 'd> OtaUpdater<'a, 'd> {
                 crate::partitions::DataPartitionSubType::Ota,
             ))?;
         if let Some(ota_part) = ota_part {
-            let ota_part = ota_part.as_flash_region(self.flash);
+            let ota_part = ota_part.as_auto_flash_region(self.flash);
             let ota = crate::ota::Ota::new(ota_part, self.ota_count)?;
             Ok(ota)
         } else {
@@ -94,7 +93,7 @@ impl<'a, 'd> OtaUpdater<'a, 'd> {
         let next = if let Some(booted) = booted {
             if booted.partition_type() == crate::partitions::PartitionType::App(next) {
                 AppPartitionSubType::from_ota_app_number(
-                    (current.ota_app_number() + 2) % self.ota_count as u8,
+                    (next.ota_app_number() + 1) % self.ota_count as u8,
                 )?
             } else {
                 next
@@ -111,18 +110,20 @@ impl<'a, 'd> OtaUpdater<'a, 'd> {
         self.ota_data()?.current_app_partition()
     }
 
-    /// Get the [OtaImageState] of the currently selected partition.
+    /// Returns the [`OtaImageState`] of the currently selected partition.
     ///
     /// # Errors
-    /// A [Error::InvalidState] if no partition is currently selected.
+    ///
+    /// [`Error::InvalidState`] if no partition is currently selected.
     pub fn current_ota_state(&mut self) -> Result<OtaImageState, Error> {
         self.ota_data()?.current_ota_state()
     }
 
-    /// Set the [OtaImageState] of the currently selected slot.
+    /// Sets the [`OtaImageState`] of the currently selected slot.
     ///
     /// # Errors
-    /// A [Error::InvalidState] if no partition is currently selected.
+    ///
+    /// [`Error::InvalidState`] if no partition is currently selected.
     pub fn set_current_ota_state(&mut self, state: OtaImageState) -> Result<(), Error> {
         self.ota_data()?.set_current_ota_state(state)
     }
@@ -136,21 +137,26 @@ impl<'a, 'd> OtaUpdater<'a, 'd> {
         self.ota_data()?.set_current_app_partition(next_slot)
     }
 
-    /// Returns a [FlashRegion] along with the [AppPartitionSubType] for the
+    /// Returns an [AutoFlashRegion] along with the [AppPartitionSubType] for the
     /// partition which would be selected by [Self::activate_next_partition].
-    pub fn next_partition(&mut self) -> Result<(FlashRegion<'_, 'd>, AppPartitionSubType), Error> {
+    ///
+    /// The region is encrypted when flash encryption is enabled. Erase it before
+    /// writing the new image.
+    pub fn next_partition(
+        &mut self,
+    ) -> Result<(AutoFlashRegion<'_, 'd>, AppPartitionSubType), Error> {
         let next_slot = self.next_ota_part()?;
 
         let flash_region = self
             .pt
             .find_partition(crate::partitions::PartitionType::App(next_slot))?
             .ok_or(Error::Invalid)?
-            .as_flash_region(self.flash);
+            .as_auto_flash_region(self.flash);
 
         Ok((flash_region, next_slot))
     }
 
-    /// Reset the OTA-data.
+    /// Resets the OTA-data.
     ///
     /// If present this will activate the FACTORY image, OTA0 otherwise.
     pub fn reset_data(&mut self) -> Result<(), Error> {

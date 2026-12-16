@@ -157,11 +157,12 @@ mod tests {
     #[test]
     async fn default_handler_does_not_run_because_gpio_is_defined() {
         let peripherals = esp_hal::init(esp_hal::Config::default());
+        hil_test::init_logger!(peripherals);
 
         let (gpio1, gpio2) = hil_test::common_test_pins!(peripherals);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let counter = drive_pins(gpio1, gpio2).await;
 
@@ -172,13 +173,14 @@ mod tests {
     #[test]
     async fn default_handler_runs_because_handler_is_set() {
         let peripherals = esp_hal::init(esp_hal::Config::default());
+        hil_test::init_logger!(peripherals);
 
         let mut io = Io::new(peripherals.IO_MUX);
         io.set_interrupt_handler(interrupt_handler);
 
         let (gpio1, gpio2) = hil_test::common_test_pins!(peripherals);
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let counter = drive_pins(gpio1, gpio2).await;
 
@@ -189,6 +191,7 @@ mod tests {
     #[test]
     async fn task_that_runs_at_handlers_priority_is_not_locked_up() {
         let peripherals = esp_hal::init(esp_hal::Config::default());
+        hil_test::init_logger!(peripherals);
 
         // Register an interrupt handler. Since we are not dealing with raw interrupts
         // here, it's okay to do nothing. Handling async GPIO events will
@@ -199,11 +202,11 @@ mod tests {
         let (gpio1, gpio2) = hil_test::common_test_pins!(peripherals);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let interrupt_executor = mk_static!(
-            InterruptExecutor<1>,
-            InterruptExecutor::new(peripherals.FROM_CPU_INTR1)
+            InterruptExecutor<2>,
+            InterruptExecutor::new(peripherals.FROM_CPU_INTR2)
         );
         // Run the executor at interrupt priority 1, which is the same as the default
         // interrupt priority of the GPIO interrupt handler.
@@ -227,11 +230,12 @@ mod tests {
         HANDLER_MODE.store(HandlerMode::HandleAll as u8, Ordering::Relaxed);
 
         let peripherals = esp_hal::init(esp_hal::Config::default());
+        hil_test::init_logger!(peripherals);
 
         let (gpio1, gpio2) = hil_test::common_test_pins!(peripherals);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let counter = drive_pins(gpio1, gpio2).await;
 
@@ -249,6 +253,7 @@ mod tests {
         rebind_user_gpio_handler();
 
         let peripherals = esp_hal::init(esp_hal::Config::default());
+        hil_test::init_logger!(peripherals);
 
         let (gpio1, gpio2) = hil_test::common_test_pins!(peripherals);
 
@@ -257,7 +262,7 @@ mod tests {
         HANDLER_MODE.store(HandlerMode::WakeSpecificPin as u8, Ordering::Relaxed);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let counter = drive_pins(gpio1, gpio2).await;
 
@@ -279,11 +284,12 @@ mod tests {
         HANDLER_MODE.store(HandlerMode::UnlistenOnly as u8, Ordering::Relaxed);
 
         let peripherals = esp_hal::init(esp_hal::Config::default());
+        hil_test::init_logger!(peripherals);
 
         let (gpio1, gpio2) = hil_test::common_test_pins!(peripherals);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         static IO_SET_UP: ConstStaticCell<Signal<CriticalSectionRawMutex, ()>> =
             ConstStaticCell::new(Signal::<CriticalSectionRawMutex, ()>::new());
@@ -293,7 +299,6 @@ mod tests {
         let mut io = Io::new(peripherals.IO_MUX);
         esp_rtos::start_second_core(
             peripherals.CPU_CTRL,
-            peripherals.FROM_CPU_INTR1,
             mk_static!(Stack<4096>, Stack::new()),
             move || {
                 // Set the interrupt handler for GPIO.

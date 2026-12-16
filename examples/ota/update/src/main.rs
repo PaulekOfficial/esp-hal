@@ -5,18 +5,19 @@
 //! the binary. In a real world application you can get the image via HTTP(S),
 //! UART or from an sd-card etc.
 //!
-//! Adjust the target and the chip in the following commands according to the
-//! chip used!
+//! When these instructions are shown by `cargo xtask run`, `{CHIP}` and
+//! `{TARGET}` are already replaced for the selected chip, so the commands can
+//! be copy-pasted as shown.
 //!
 //! ```ignore,bash
-//! cargo xtask build examples gpio --chip=esp32
-//! espflash save-image --chip=esp32 target/xtensa-esp32-none-elf/release/gpio_interrupt target/ota_image
-//! cargo xtask build examples update --chip=esp32
-//! espflash save-image --chip=esp32 target/xtensa-esp32-none-elf/release/ota_update target/ota_image
-//! cargo xtask build examples update --chip=esp32
-//! espflash save-image --chip=esp32 target/xtensa-esp32-none-elf/release/ota_update target/ota_image
+//! cargo xtask build gpio {CHIP}
+//! espflash save-image --chip={CHIP} target/{TARGET}/release/gpio_interrupt target/ota_image
+//! cargo xtask build ota/update {CHIP}
+//! espflash save-image --chip={CHIP} target/{TARGET}/release/ota_update target/ota_image
+//! cargo xtask build ota/update {CHIP}
+//! espflash save-image --chip={CHIP} target/{TARGET}/release/ota_update target/ota_image
 //! espflash erase-flash
-//! cargo xtask run example update --chip=esp32
+//! cargo xtask run ota/update {CHIP}
 //! ```
 //!
 //! On first boot notice the firmware partition gets booted ("Loaded app from
@@ -29,29 +30,42 @@
 //! You will see the `gpio_interrupt` example gets booted from OTA1 ("Loaded app
 //! from partition at offset 0x210000")
 //!
+//! Application rollback is separate from switching the active slot. It
+//! requires a second-stage bootloader built with
+//! `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`. ESP-IDF leaves that option
+//! disabled, and the bootloader `espflash` writes follows that default.
+//!
+//! This example sets the image state to `New`, then to `Valid`. The
+//! application must do that when the option is enabled. With the default
+//! bootloader, an image that crashes stays selected and starts again.
+//!
 //! See <https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/system/ota.html>
+
+//% CHIP_FILTER: flash_driver_supported
 
 #![no_std]
 #![no_main]
 
 use esp_backtrace as _;
 use esp_hal::{
+    flash::{Config, Flash},
     gpio::{Input, InputConfig, Pull},
     main,
 };
-use esp_println::println;
-use esp_storage::FlashStorage;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 static OTA_IMAGE: &[u8] = include_bytes!("../../../../target/ota_image");
 
+const SECTOR_SIZE: usize = 4096;
+
 #[main]
 fn main() -> ! {
-    esp_println::logger::init_logger_from_env();
     let peripherals = esp_hal::init(esp_hal::Config::default());
 
-    let mut flash = FlashStorage::new(peripherals.FLASH);
+    esp_log::init_uart!(peripherals);
+
+    let mut flash = Flash::new(peripherals.FLASH, Config::default()).unwrap();
 
     let mut buffer = [0u8; esp_bootloader_esp_idf::partitions::PARTITION_TABLE_MAX_LEN];
     let pt =
@@ -59,10 +73,10 @@ fn main() -> ! {
 
     // List all partitions - this is just FYI
     for part in pt.iter() {
-        println!("{:?}", part);
+        log::info!("{:?}", part);
     }
 
-    println!("Currently booted partition {:?}", pt.booted_partition());
+    log::info!("Currently booted partition {:?}", pt.booted_partition());
 
     let mut ota =
         esp_bootloader_esp_idf::ota_updater::OtaUpdater::new(&mut flash, &mut buffer).unwrap();
@@ -74,37 +88,34 @@ fn main() -> ! {
         esp_bootloader_esp_idf::partitions::AppPartitionSubType::Factory
     };
 
-    println!(
-        "current image state {:?} (only relevant if the bootloader was built with auto-rollback support)",
-        ota.current_ota_state()
-    );
-    println!("currently selected partition {:?}", current);
+    log::info!("current image state {:?}", ota.current_ota_state());
+    log::info!("currently selected partition {:?}", current);
 
-    // Mark the current slot as VALID - this is only needed if the bootloader was
-    // built with auto-rollback support. The default pre-compiled bootloader in
-    // espflash is NOT.
+    // Confirm the running image. The bootloader requires this when it is
+    // built with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`. The bootloader
+    // `espflash` writes leaves that option disabled. See `OtaImageState`.
     if let Ok(state) = ota.current_ota_state() {
         if state == esp_bootloader_esp_idf::ota::OtaImageState::New
             || state == esp_bootloader_esp_idf::ota::OtaImageState::PendingVerify
         {
-            println!("Changed state to VALID");
+            log::info!("Changed state to VALID");
             ota.set_current_ota_state(esp_bootloader_esp_idf::ota::OtaImageState::Valid)
                 .unwrap();
         }
     }
 
-    let button =
-        cfg_select! {
-            any(feature = "esp32", feature = "esp32s2", feature = "esp32s3") => peripherals.GPIO0,
-            feature = "esp32c5" => peripherals.GPIO28,
-            feature = "esp32p4" => peripherals.GPIO35,
-            feature = "esp32s31" => peripherals.GPIO61,
-            _ => peripherals.GPIO9,
-        };
+    let button = cfg_select! {
+        any(feature = "esp32", feature = "esp32s2", feature = "esp32s3") => peripherals.GPIO0,
+        feature = "esp32c5" => peripherals.GPIO28,
+        feature = "esp32p4" => peripherals.GPIO35,
+        feature = "esp32h4" => peripherals.GPIO34,
+        feature = "esp32s31" => peripherals.GPIO61,
+        _ => peripherals.GPIO9,
+    };
 
     let boot_button = Input::new(button, InputConfig::default().with_pull(Pull::Up));
 
-    println!("Press boot button to flash and switch to the next OTA slot");
+    log::info!("Press boot button to flash and switch to the next OTA slot");
     let mut done = false;
     loop {
         if boot_button.is_low() && !done {
@@ -112,18 +123,33 @@ fn main() -> ! {
 
             let (mut next_app_partition, part_type) = ota.next_partition().unwrap();
 
-            println!("Flashing image to {:?}", part_type);
+            log::info!("Flashing image to {:?}", part_type);
 
-            // write to the app partition
-            for (sector, chunk) in OTA_IMAGE.chunks(4096).enumerate() {
-                println!("Writing sector {sector}...");
+            // Write to the app partition. The region is encrypted if flash
+            // encryption is enabled.
+            let mut sector_buffer = [0xff; SECTOR_SIZE];
+            for (sector, chunk) in OTA_IMAGE.chunks(SECTOR_SIZE).enumerate() {
+                log::info!("Writing sector {sector}...");
 
+                let offset = (sector * SECTOR_SIZE) as u32;
                 next_app_partition
-                    .write((sector * 4096) as u32, chunk)
+                    .erase(offset, offset + SECTOR_SIZE as u32)
+                    .unwrap();
+
+                // Encrypted writes must be a multiple of 16 bytes, so pad the
+                // last chunk with erased bytes.
+                sector_buffer.fill(0xff);
+                sector_buffer[..chunk.len()].copy_from_slice(chunk);
+                let len = chunk.len().next_multiple_of(16);
+                next_app_partition
+                    .write(offset, &sector_buffer[..len])
                     .unwrap();
             }
 
-            println!("Changing OTA slot and setting the state to NEW");
+            // `New` is the state a rollback-enabled bootloader changes to
+            // `PendingVerify` on the next boot. The default `espflash`
+            // bootloader leaves `New` unchanged.
+            log::info!("Changing OTA slot and setting the state to NEW");
 
             ota.activate_next_partition().unwrap();
             ota.set_current_ota_state(esp_bootloader_esp_idf::ota::OtaImageState::New)

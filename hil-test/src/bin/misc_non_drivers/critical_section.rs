@@ -3,22 +3,23 @@ mod tests {
     use esp_hal::{
         clock::CpuClock,
         interrupt::{InterruptHandler, Priority, software::SoftwareInterrupt},
-        peripherals::{FROM_CPU_INTR0, FROM_CPU_INTR1, Peripherals},
+        peripherals::{FROM_CPU_INTR2, FROM_CPU_INTR3, Peripherals},
         sync::RawPriorityLimitedMutex,
     };
     use esp_sync::NonReentrantMutex;
     use portable_atomic::{AtomicU32, Ordering};
 
     fn test_access_at_priority(p: Peripherals, priority: Priority) {
+        hil_test::init_logger!(p);
         static LOCK: RawPriorityLimitedMutex = RawPriorityLimitedMutex::new(Priority::Priority1);
 
         extern "C" fn access() {
-            SoftwareInterrupt::new(unsafe { FROM_CPU_INTR1::steal() }).reset();
+            SoftwareInterrupt::new(unsafe { FROM_CPU_INTR3::steal() }).reset();
             LOCK.lock(|| {});
             embedded_test::export::check_outcome(());
         }
 
-        let mut prio_2_interrupt = SoftwareInterrupt::new(p.FROM_CPU_INTR1);
+        let mut prio_2_interrupt = SoftwareInterrupt::new(p.FROM_CPU_INTR3);
 
         prio_2_interrupt.set_interrupt_handler(InterruptHandler::new(access, priority));
 
@@ -27,14 +28,15 @@ mod tests {
     }
 
     fn software_interrupt_fires_before_returning(p: Peripherals) {
+        hil_test::init_logger!(p);
         static COUNTER: AtomicU32 = AtomicU32::new(0);
 
         extern "C" fn increment() {
-            SoftwareInterrupt::new(unsafe { FROM_CPU_INTR0::steal() }).reset();
+            SoftwareInterrupt::new(unsafe { FROM_CPU_INTR2::steal() }).reset();
             COUNTER.fetch_add(1, Ordering::AcqRel);
         }
 
-        let mut interrupt = SoftwareInterrupt::new(p.FROM_CPU_INTR0);
+        let mut interrupt = SoftwareInterrupt::new(p.FROM_CPU_INTR2);
         interrupt.set_interrupt_handler(InterruptHandler::new(increment, Priority::Priority1));
 
         const ITERATIONS: u32 = 100;
@@ -57,7 +59,8 @@ mod tests {
     }
 
     #[test]
-    fn critical_section_is_reentrant() {
+    fn critical_section_is_reentrant(p: Peripherals) {
+        hil_test::init_logger!(p);
         let mut flag = false;
 
         critical_section::with(|_| {
@@ -70,7 +73,8 @@ mod tests {
     }
 
     #[test]
-    fn non_reentrant_mutex_can_provide_mutable_access() {
+    fn non_reentrant_mutex_can_provide_mutable_access(p: Peripherals) {
+        hil_test::init_logger!(p);
         let flag = NonReentrantMutex::new(false);
 
         flag.with(|f| {
@@ -83,7 +87,8 @@ mod tests {
 
     #[test]
     #[should_panic]
-    fn non_reentrant_mutex_is_not_reentrant() {
+    fn non_reentrant_mutex_is_not_reentrant(p: Peripherals) {
+        hil_test::init_logger!(p);
         let flag = NonReentrantMutex::new(false);
 
         flag.with(|_f| {
@@ -95,24 +100,25 @@ mod tests {
 
     #[test]
     fn priority_lock_tests(peripherals: Peripherals) {
+        hil_test::init_logger!(peripherals);
         static COUNTER: AtomicU32 = AtomicU32::new(0);
 
         extern "C" fn increment<const INT: u8>() {
             match INT {
-                0 => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR0::steal() }).reset(),
-                1 => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR1::steal() }).reset(),
+                2 => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR2::steal() }).reset(),
+                3 => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR3::steal() }).reset(),
                 _ => unreachable!(),
             }
             COUNTER.fetch_add(1, Ordering::AcqRel);
         }
 
-        let mut prio_1_interrupt = SoftwareInterrupt::new(peripherals.FROM_CPU_INTR0);
-        let mut prio_2_interrupt = SoftwareInterrupt::new(peripherals.FROM_CPU_INTR1);
+        let mut prio_1_interrupt = SoftwareInterrupt::new(peripherals.FROM_CPU_INTR2);
+        let mut prio_2_interrupt = SoftwareInterrupt::new(peripherals.FROM_CPU_INTR3);
 
         prio_1_interrupt
-            .set_interrupt_handler(InterruptHandler::new(increment::<0>, Priority::Priority1));
+            .set_interrupt_handler(InterruptHandler::new(increment::<2>, Priority::Priority1));
         prio_2_interrupt
-            .set_interrupt_handler(InterruptHandler::new(increment::<1>, Priority::Priority2));
+            .set_interrupt_handler(InterruptHandler::new(increment::<3>, Priority::Priority2));
 
         let lock = RawPriorityLimitedMutex::new(Priority::Priority1);
 
@@ -148,19 +154,20 @@ mod tests {
 
     #[test]
     fn max_priority_lock_is_masking_interrupt(peripherals: Peripherals) {
+        hil_test::init_logger!(peripherals);
         static COUNTER: AtomicU32 = AtomicU32::new(0);
 
         extern "C" fn increment<const INT: u8>() {
             match INT {
-                0 => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR0::steal() }).reset(),
-                1 => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR1::steal() }).reset(),
+                2 => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR2::steal() }).reset(),
+                3 => SoftwareInterrupt::new(unsafe { FROM_CPU_INTR3::steal() }).reset(),
                 _ => unreachable!(),
             }
             COUNTER.fetch_add(1, Ordering::AcqRel);
         }
 
-        let mut interrupt = SoftwareInterrupt::new(peripherals.FROM_CPU_INTR0);
-        interrupt.set_interrupt_handler(InterruptHandler::new(increment::<0>, Priority::Priority1));
+        let mut interrupt = SoftwareInterrupt::new(peripherals.FROM_CPU_INTR2);
+        interrupt.set_interrupt_handler(InterruptHandler::new(increment::<2>, Priority::Priority1));
 
         let lock = RawPriorityLimitedMutex::new(Priority::max());
 
@@ -177,6 +184,7 @@ mod tests {
     #[test]
     #[cfg(all(multi_core, soc_has_cpu_ctrl))]
     fn critical_section_on_multi_core(p: Peripherals) {
+        hil_test::init_logger!(p);
         // TODO: test other locks, too
         use core::{cell::Cell, sync::atomic::AtomicBool};
 
@@ -221,6 +229,45 @@ mod tests {
             let data_ref = COUNTER.borrow(cs);
             assert_eq!(data_ref.get(), 3000);
         });
+    }
+
+    #[test]
+    #[cfg(all(multi_core, soc_has_cpu_ctrl))]
+    fn park_does_not_stop_a_core_in_a_critical_section(p: Peripherals) {
+        hil_test::init_logger!(p);
+        use esp_hal::system::{Cpu, CpuControl, Stack};
+        use hil_test::mk_static;
+
+        static IN_SECTION: AtomicU32 = AtomicU32::new(0);
+
+        let mut cpu_control = CpuControl::new(p.CPU_CTRL);
+        let app_core_stack = mk_static!(Stack<8192>, Stack::new());
+
+        // The APP core is in a critical section nearly all the time. A raw stall thus stops the APP
+        // core in the critical section, and the critical section below waits forever.
+        let _guard = cpu_control
+            .start_app_core(app_core_stack, || {
+                loop {
+                    critical_section::with(|_| {
+                        IN_SECTION.fetch_add(1, Ordering::Relaxed);
+                        for _ in 0..1000 {
+                            core::hint::spin_loop();
+                        }
+                    });
+                }
+            })
+            .unwrap();
+
+        while IN_SECTION.load(Ordering::Relaxed) == 0 {}
+
+        for _ in 0..1000 {
+            let parked = cpu_control.park_core(Cpu::AppCpu);
+            critical_section::with(|_| {});
+            drop(parked);
+        }
+
+        let before = IN_SECTION.load(Ordering::Relaxed);
+        while IN_SECTION.load(Ordering::Relaxed) == before {}
     }
 
     #[test]

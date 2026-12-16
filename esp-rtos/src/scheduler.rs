@@ -5,21 +5,16 @@ use core::{
     ptr::NonNull,
 };
 
-#[cfg(feature = "alloc")]
-use allocator_api2::boxed::Box;
-use embassy_sync::blocking_mutex::Mutex;
 use esp_hal::{system::Cpu, time::Instant};
 use esp_sync::RawMutex;
 use macros::ram;
 
-#[cfg(feature = "alloc")]
-use crate::InternalMemory;
 #[cfg(feature = "rtos-trace")]
 use crate::TraceEvents;
 #[cfg(feature = "embassy")]
 use crate::timer::embassy::TimerQueue;
 use crate::{
-    run_queue::{Priority, RunQueue},
+    run_queue::{Priority, RunQueue, RunSchedulerOn},
     task::{
         self,
         ContextExt,
@@ -88,6 +83,11 @@ pub(crate) struct SchedulerState {
     /// boot core, because a thread-mode executor can be created before the main task starts the
     /// scheduler. Use `time_driver.is_some()` to tell the two cases apart.
     pub(crate) active_cores: ActiveCores,
+
+    /// Set by a refused automatic light sleep, cleared by each scheduler run. While set, the idle
+    /// hook makes no new attempt, so the cores do not keep parking and waking each other.
+    #[cfg(all(sleep_light_sleep, multi_core))]
+    pub(crate) light_sleep_refused: bool,
 }
 
 pub(crate) struct CpuState {
@@ -129,13 +129,13 @@ impl CpuState {
             main_task: Task {
                 cpu_context: CpuContext::new(),
                 thread_local: ThreadLocalData::new(),
+                name: None,
                 state: TaskState::Ready,
                 stack: core::ptr::slice_from_raw_parts_mut(core::ptr::null_mut(), 0),
                 #[cfg(any(hw_task_overflow_detection, sw_task_overflow_detection))]
                 stack_guard: core::ptr::null_mut(),
                 #[cfg(sw_task_overflow_detection)]
                 stack_guard_value: 0,
-                #[cfg(feature = "esp-radio")]
                 current_wait_queue: None,
                 priority: Priority::ZERO,
                 #[cfg(multi_core)]
@@ -150,8 +150,7 @@ impl CpuState {
                 timer_queue_item: TaskListItem::None,
                 delete_list_item: TaskListItem::None,
 
-                #[cfg(feature = "alloc")]
-                heap_allocated: false,
+                thread: None,
             },
         }
     }
@@ -170,12 +169,20 @@ impl SchedulerState {
             per_cpu: [const { CpuState::new() }; Cpu::COUNT],
 
             active_cores: ActiveCores::Single(Cpu::ProCpu),
+
+            #[cfg(all(sleep_light_sleep, multi_core))]
+            light_sleep_refused: false,
         }
     }
 
     #[cfg(multi_core)]
     pub(crate) fn priority_of_core(per_cpu: &[CpuState], core: usize) -> Priority {
-        unsafe { per_cpu[core].current_task.as_ref() }
+        Self::priority_of_task(per_cpu[core].current_task)
+    }
+
+    #[cfg(multi_core)]
+    fn priority_of_task(task: *mut Task) -> Priority {
+        unsafe { task.as_ref() }
             .map(|task| task.priority)
             .unwrap_or(Priority::ZERO)
     }
@@ -199,30 +206,19 @@ impl SchedulerState {
         }
     }
 
-    #[cfg(feature = "esp-radio")]
-    pub(crate) fn create_task(
-        &mut self,
-        name: &str,
-        task: extern "C" fn(*mut c_void),
-        param: *mut c_void,
-        task_stack_size: usize,
-        priority: usize,
-        pinned_to: Option<Cpu>,
-    ) -> TaskPtr {
-        if let Some(cpu) = pinned_to {
+    /// Adds a task to the scheduler.
+    ///
+    /// The caller must have initialized the `Task` object, and must keep it alive until the task
+    /// is deleted.
+    pub(crate) fn register_task(&mut self, mut task_ptr: TaskPtr) {
+        #[cfg(multi_core)]
+        if let Some(cpu) = unsafe { task_ptr.as_ref().pinned_to } {
             assert!(
                 self.active_cores.contains(cpu),
                 "Cannot create a task on {:?}, because the scheduler does not run on it",
                 cpu
             );
         }
-
-        let mut task = Box::new_in(
-            Task::new(name, task, param, task_stack_size, priority, pinned_to),
-            InternalMemory,
-        );
-        task.heap_allocated = true;
-        let mut task_ptr = NonNull::from(Box::leak(task));
 
         unsafe {
             task_ptr
@@ -240,17 +236,17 @@ impl SchedulerState {
                 .mark_task_ready(&self.per_cpu, self.active_cores, task_ptr);
         task::trigger_scheduler(run_scheduler);
 
-        debug!("Task '{}' created: {:?}", name, task_ptr);
-
-        task_ptr
+        debug!("Task created: {:?}", task_ptr);
     }
 
     /// Deletes the tasks marked for deletion on `cpu`, except the one that owns `current_sp`.
     ///
     /// A task that deletes itself keeps running on its own stack until the scheduler switches away
     /// from it. Freeing that stack here would hand it back to the allocator while this CPU still
-    /// writes to it, and the other core could hand it out again. Such a task stays in the list, and
-    /// a later scheduler run deletes it, once this CPU runs on a different stack.
+    /// writes to it, and the other core could hand it out again. Such a task stays in the list,
+    /// and this function requests another scheduler run, which deletes the task once this CPU runs
+    /// on a different stack. Without that request the task could stay in the list forever, because
+    /// a CPU that has nothing else to run goes idle.
     ///
     /// Only the task the CPU currently runs on can be deferred, so the list holds at most one task
     /// after this function returns.
@@ -274,24 +270,28 @@ impl SchedulerState {
 
         if let Some(task_ptr) = in_use {
             self.per_cpu[cpu as usize].to_delete.push(task_ptr);
+            task::trigger_scheduler(RunSchedulerOn::RunOnCore(cpu));
         }
     }
 
-    fn run_scheduler(&mut self, task_switch: impl FnOnce(*mut CpuContext, *mut CpuContext)) {
+    /// Selects the next task of the current CPU.
+    ///
+    /// The scheduler runs on the switch stack of the CPU. `current_sp` is the stack pointer of the
+    /// interrupted context.
+    fn run_scheduler(
+        &mut self,
+        current_sp: u32,
+        task_switch: impl FnOnce(*mut CpuContext, *mut CpuContext),
+    ) {
         #[cfg(feature = "rtos-trace")]
         rtos_trace::trace::marker_begin(TraceEvents::RunSchedule as u32);
 
         let cpu = Cpu::current();
         let current_cpu = cpu as usize;
 
-        let current_sp: u32;
-        cfg_select! {
-            xtensa => unsafe {
-                core::arch::asm!("mov {0}, sp", out(reg) current_sp);
-            },
-            _ => unsafe {
-                core::arch::asm!("mv {0}, sp", out(reg) current_sp);
-            },
+        #[cfg(all(sleep_light_sleep, multi_core))]
+        {
+            self.light_sleep_refused = false;
         }
 
         if !self.per_cpu[cpu as usize].to_delete.is_empty() {
@@ -334,8 +334,20 @@ impl SchedulerState {
                 .mark_task_ready(&self.per_cpu, self.active_cores, current_task);
         }
 
-        let mut arm_next_timeslice_tick = false;
-        let next_task = self.run_queue.pop();
+        #[cfg(multi_core)]
+        let mut arm_peer_timeslice = false;
+
+        #[cfg(multi_core)]
+        let other_core_task = self.per_cpu[1 - current_cpu].current_task;
+
+        let next = self.run_queue.pop(
+            #[cfg(multi_core)]
+            cpu,
+            #[cfg(multi_core)]
+            other_core_task,
+        );
+        let arm_next_timeslice_tick = next.as_ref().is_some_and(|next| next.time_slice);
+        let next_task = next.map(|next| next.task);
         if next_task != current_task || deleted_self {
             debug!("Switching task {:?} -> {:?}", current_task, next_task);
 
@@ -345,20 +357,23 @@ impl SchedulerState {
                 #[cfg(feature = "rtos-trace")]
                 rtos_trace::trace::task_exec_end(); // FIXME: rtos-trace should take the task ID for multi-core
 
-                // TODO: the SMP scheduler relies on at least the context saving to happen within
-                // the scheduler's critical section. We can't run the scheduler on the other core
-                // while it might try to restore a partially saved context.
+                // The other CPU can take this task as soon as the scheduler releases its lock. The
+                // context of the task is complete before that, and this CPU does not use the stack
+                // of the task after `task_switch`: the scheduler runs on the switch stack.
                 #[cfg(multi_core)]
                 let current_ref = unsafe { current.as_ref() };
-                // The other core can only pick up the task we switch away from if it runs the
-                // scheduler, too.
                 #[cfg(multi_core)]
                 if self.active_cores.is_smp()
+                    && current.state() == TaskState::Ready
                     && current_ref.pinned_to.is_none()
-                    && current_ref.priority
-                        >= Self::priority_of_core(&self.per_cpu, 1 - current_cpu)
                 {
-                    task::schedule_other_core();
+                    let peer_priority = Self::priority_of_task(other_core_task);
+                    if other_core_task.is_null() || current_ref.priority > peer_priority {
+                        task::schedule_other_core();
+                    } else if current_ref.priority == peer_priority {
+                        // An immediate switch can cause the cores to keep interrupting each other.
+                        arm_peer_timeslice = true;
+                    }
                 }
 
                 unsafe { &raw mut (*current.as_ptr()).cpu_context }
@@ -371,11 +386,6 @@ impl SchedulerState {
                 rtos_trace::trace::task_exec_begin(next.rtos_trace_id());
 
                 unsafe { next.as_ref().set_up_stack_watchpoint() };
-
-                // If there are more tasks at this priority level, we need to schedule a timeslice
-                // tick.
-                let new_core_priority = next.priority(&mut self.run_queue);
-                arm_next_timeslice_tick = !self.run_queue.is_level_empty(new_core_priority);
 
                 unsafe { &raw mut (*next.as_ptr()).cpu_context }
             } else {
@@ -419,29 +429,35 @@ impl SchedulerState {
         let time_driver = unwrap!(self.time_driver.as_mut());
         let now = crate::now();
         time_driver.set_time_slice(cpu, now, arm_next_timeslice_tick);
+        #[cfg(multi_core)]
+        if arm_peer_timeslice {
+            for peer in Cpu::other() {
+                time_driver.ensure_time_slice(peer, now);
+            }
+        }
         time_driver.arm_next_wakeup(now);
 
         #[cfg(feature = "rtos-trace")]
         rtos_trace::trace::marker_end(TraceEvents::RunSchedule as u32);
     }
 
-    pub(crate) fn switch_task(&mut self, #[cfg(xtensa)] trap_frame: &mut CpuContext) {
-        self.run_scheduler(|current_context, next_context| {
+    /// Runs the scheduler, and calls `task_switch` with the context of the current task (null if
+    /// the task deleted itself) and the context of the next task, if they differ.
+    pub(crate) fn switch_task(
+        &mut self,
+        current_sp: u32,
+        task_switch: impl FnOnce(*mut CpuContext, *mut CpuContext),
+    ) {
+        self.run_scheduler(current_sp, |current_context, next_context| {
             trace!(
                 "Task switch: {:x} -> {:x}",
                 current_context as usize, next_context as usize
             );
-            task::task_switch(
-                current_context,
-                next_context,
-                #[cfg(xtensa)]
-                trap_frame,
-            )
+            task_switch(current_context, next_context)
         });
     }
 
     /// Returns whether `task` is the main task of any CPU.
-    #[cfg(feature = "esp-radio")]
     fn is_main_task(&self, task: TaskPtr) -> bool {
         self.per_cpu
             .iter()
@@ -449,7 +465,7 @@ impl SchedulerState {
     }
 
     /// Returns the CPU that runs `task`, if that CPU is not the current one.
-    #[cfg(all(multi_core, feature = "esp-radio"))]
+    #[cfg(multi_core)]
     fn other_cpu_running(&self, task: TaskPtr) -> Option<Cpu> {
         let current_cpu = Cpu::current();
         Cpu::all().find(|cpu| {
@@ -458,7 +474,6 @@ impl SchedulerState {
         })
     }
 
-    #[cfg(feature = "esp-radio")]
     pub(crate) fn schedule_task_deletion(&mut self, task_to_delete: Option<TaskPtr>) -> bool {
         let current_task = SCHEDULER.current_task();
         let task_to_delete = task_to_delete.unwrap_or(current_task);
@@ -490,12 +505,14 @@ impl SchedulerState {
                         self.mark_for_deletion(cpu, task_to_delete);
                         task::schedule_other_core();
                     } else {
+                        task_to_delete.set_state(TaskState::Deleted);
                         self.delete_task(task_to_delete);
                     }
                 }
                 _ => {
                     // On a single CPU, a task that is not the current task does not run, so its
                     // stack is not in use.
+                    task_to_delete.set_state(TaskState::Deleted);
                     self.delete_task(task_to_delete);
                 }
             }
@@ -505,7 +522,6 @@ impl SchedulerState {
     }
 
     /// Marks `task` deleted, and queues it to be deleted by a scheduler run on `cpu`.
-    #[cfg(feature = "esp-radio")]
     fn mark_for_deletion(&mut self, cpu: Cpu, task: TaskPtr) {
         if task.state() != TaskState::Deleted {
             self.per_cpu[cpu as usize].to_delete.push(task);
@@ -529,33 +545,26 @@ impl SchedulerState {
         task::trigger_scheduler(run_scheduler);
     }
 
-    fn delete_task(&mut self, mut to_delete: TaskPtr) {
+    fn delete_task(&mut self, to_delete: TaskPtr) {
         unsafe {
-            cfg_select! {
-                xtensa => {
-                    let saved_sp = to_delete.as_ref().cpu_context.A1 as usize;
-                }
-                _ => {
-                    let saved_sp = to_delete.as_ref().cpu_context.sp;
-                }
-            }
+            let saved_sp = cfg_select! {
+                xtensa => to_delete.as_ref().cpu_context.A1 as usize,
+                _ => to_delete.as_ref().cpu_context.sp,
+            };
             to_delete.as_ref().ensure_no_stack_overflow(saved_sp)
         };
 
         debug!("Dropping task: {:x}", to_delete.as_ptr() as usize);
-        unsafe {
-            #[cfg(feature = "alloc")]
-            if to_delete.as_ref().heap_allocated {
-                let task = Box::from_raw_in(to_delete.as_ptr(), InternalMemory);
-                core::mem::drop(task);
-                return;
-            }
 
-            core::ptr::drop_in_place(to_delete.as_mut());
-        }
+        // The task locates the memory block of the thread, so the owner of the block destroys the
+        // task when it releases the memory.
+        let thread = unwrap!(
+            unsafe { to_delete.as_ref().thread },
+            "The main task cannot be deleted"
+        );
+        unsafe { crate::thread::release(thread, self) };
     }
 
-    #[cfg(feature = "esp-radio")]
     fn remove_from_all_queues(&mut self, mut task: TaskPtr) {
         self.all_tasks.remove(task);
         unwrap!(self.time_driver.as_mut()).timer_queue.remove(task);
@@ -573,12 +582,7 @@ impl SchedulerState {
             let task = unsafe { task.as_ref() };
             let in_queue = task.in_run_or_wait_queue;
 
-            let in_waitqueue = cfg_select! {
-                feature = "esp-radio" => task.current_wait_queue.is_some(),
-                _ => false,
-            };
-
-            in_queue && !in_waitqueue
+            in_queue && task.current_wait_queue.is_none()
         };
 
         if task_in_run_queue {
@@ -636,13 +640,18 @@ impl GlobalState {
 }
 
 pub(crate) struct Scheduler {
-    inner: Mutex<RawMutex, GlobalState>,
+    lock: RawMutex,
+    state: GlobalState,
 }
+
+// Safety: `state` is only accessed with `lock` held.
+unsafe impl Sync for Scheduler {}
 
 impl Scheduler {
     const fn new() -> Self {
         Self {
-            inner: Mutex::new(GlobalState::new()),
+            lock: RawMutex::new(),
+            state: GlobalState::new(),
         }
     }
 
@@ -651,7 +660,8 @@ impl Scheduler {
     }
 
     pub(crate) fn with_shared<R>(&self, cb: impl FnOnce(&GlobalState) -> R) -> R {
-        self.inner.lock(cb)
+        // Interrupt handlers re-enter this lock through wakers.
+        self.lock.lock(|| cb(&self.state))
     }
 
     pub(crate) fn current_task(&self) -> TaskPtr {
@@ -659,30 +669,8 @@ impl Scheduler {
 
         unwrap!(
             TaskPtr::new(tp),
-            "The scheduler has not been started. Make sure to call `esp_rtos::init()` before trying to access the current task."
+            "The scheduler has not been started. Make sure to call `esp_rtos::start()` before trying to access the current task."
         )
-    }
-
-    #[cfg(feature = "esp-radio")]
-    pub(crate) fn create_task(
-        &self,
-        name: &str,
-        task: extern "C" fn(*mut c_void),
-        param: *mut c_void,
-        task_stack_size: usize,
-        priority: u32,
-        pinned_to: Option<Cpu>,
-    ) -> TaskPtr {
-        self.with(|state| {
-            state.create_task(
-                name,
-                task,
-                param,
-                task_stack_size,
-                priority as usize,
-                pinned_to,
-            )
-        })
     }
 
     pub(crate) fn sleep_until(&self, wake_at: Instant) -> bool {

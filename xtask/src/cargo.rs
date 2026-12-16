@@ -143,7 +143,7 @@ pub struct CargoArgsBuilder {
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) manifest_path: Option<PathBuf>,
     pub(crate) toolchain: Option<String>,
-    pub(crate) subcommand: String,
+    pub(crate) subcommand: Vec<String>,
     pub(crate) target: Option<String>,
     pub(crate) features: Vec<String>,
     pub(crate) args: Vec<String>,
@@ -189,7 +189,17 @@ impl CargoArgsBuilder {
     where
         S: Into<String>,
     {
-        self.subcommand = subcommand.into();
+        self.subcommand = vec![subcommand.into()];
+        self
+    }
+
+    /// Appends a subcommand word before Cargo options and other arguments.
+    #[must_use]
+    pub fn subcommand_arg<S>(mut self, arg: S) -> Self
+    where
+        S: Into<String>,
+    {
+        self.subcommand.push(arg.into());
         self
     }
 
@@ -278,7 +288,7 @@ impl CargoArgsBuilder {
             args.push(format!("+{toolchain}"));
         }
 
-        args.push(self.subcommand.clone());
+        args.extend_from_slice(&self.subcommand);
 
         if let Some(manifest_path) = &self.manifest_path {
             args.push("--manifest-path".to_string());
@@ -438,11 +448,10 @@ impl CargoCommandBatcher {
 
             for item in group.iter() {
                 // Only some commands can be batched
-                let batchable = ["build", "doc", "check"];
-                if !batchable
-                    .iter()
-                    .any(|&subcommand| subcommand == item.subcommand)
-                {
+                if !matches!(
+                    item.subcommand.as_slice(),
+                    [command] if matches!(command.as_str(), "build" | "doc" | "check")
+                ) {
                     all.push(Self::build_one_for_cargo(item));
                     continue;
                 }
@@ -601,7 +610,7 @@ const DEPENDENCY_KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-
 impl CargoToml {
     /// Load and parse the Cargo.toml for the specified package in the given workspace.
     pub fn new(workspace: &Path, package: Package) -> Result<Self> {
-        let package_path = workspace.join(package.to_string());
+        let package_path = workspace.join(package.directory());
         let manifest_path = package_path.join("Cargo.toml");
         if !manifest_path.exists() {
             bail!(
@@ -633,6 +642,18 @@ impl CargoToml {
             })
     }
 
+    /// Load the Cargo.toml for `package` as it existed at `git_ref`, so a frozen
+    /// crate's requirements come from its release tag rather than the working
+    /// tree that `bump_crate_version` rewrites.
+    pub fn at_ref(workspace: &Path, package: Package, git_ref: &str) -> Result<Self> {
+        let repo_relative = format!("{}/Cargo.toml", package.directory());
+        let manifest = crate::git::show_file_at_ref(workspace, git_ref, &repo_relative)
+            .with_context(|| {
+                format!("Failed to read {repo_relative} at {git_ref} for package {package}")
+            })?;
+        Self::from_str(workspace, package, &manifest)
+    }
+
     /// Create a `CargoToml` instance from a manifest string.
     pub fn from_str(workspace: &Path, package: Package, manifest: &str) -> Result<Self> {
         // Parse the manifest string into a mutable TOML document.
@@ -662,7 +683,7 @@ impl CargoToml {
 
     /// Get the absolute path to the package directory.
     pub fn package_path(&self) -> PathBuf {
-        self.workspace.join(self.package.to_string())
+        self.workspace.join(self.package.directory())
     }
 
     /// Get the absolute path to the Cargo.toml file of the package.
@@ -778,6 +799,52 @@ impl CargoToml {
         dependencies
     }
 
+    /// The in-repo subset of [`dependency_requirements`], each dependency
+    /// resolved to its [`Package`].
+    pub fn repo_dependency_requirements(&mut self) -> Vec<(Package, String)> {
+        self.dependency_requirements()
+            .into_iter()
+            .filter_map(|(name, req)| Package::from_str(&name, true).ok().map(|pkg| (pkg, req)))
+            .collect()
+    }
+
+    /// Every non-dev dependency as a sorted `(name, requirement)` pair, so two
+    /// manifests can be diffed for drift directly. Renamed deps resolve to the
+    /// real crate name; deps without a `version` are skipped.
+    pub fn dependency_requirements(&mut self) -> Vec<(String, String)> {
+        let mut dependencies = Vec::new();
+        self.visit_dependencies(|_, dependency_kind, table| {
+            if dependency_kind == "dev-dependencies" {
+                return;
+            }
+            for (key, value) in table.iter() {
+                let (name, version) = match value {
+                    Item::Value(Value::String(version)) => (key, Some(version.value().to_string())),
+                    Item::Value(Value::InlineTable(t)) => {
+                        let name = t.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+                        let version = t.get("version").and_then(|v| v.as_str()).map(String::from);
+                        (name, version)
+                    }
+                    Item::Table(t) => {
+                        let name = t.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+                        let version = t.get("version").and_then(|v| v.as_str()).map(String::from);
+                        (name, version)
+                    }
+                    _ => (key, None),
+                };
+
+                if let Some(version) = version {
+                    dependencies.push((name.to_string(), version));
+                }
+            }
+        });
+        dependencies.sort();
+        dependencies.dedup();
+        dependencies
+    }
+
+    /// Only the release commands rewrite dependency requirements.
+    #[cfg_attr(not(feature = "release"), allow(dead_code))]
     pub(crate) fn change_version_of_dependency(
         &mut self,
         package_name: &str,
@@ -839,6 +906,7 @@ impl CargoToml {
     }
 }
 
+#[cfg_attr(not(feature = "release"), allow(dead_code))]
 fn format_dependency_version(previous: &str, new: &semver::Version) -> String {
     // we can expect the version specified in a TOML to be valid
     let previous = semver::VersionReq::parse(previous).unwrap();
@@ -904,6 +972,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subcommand_words_precede_cargo_options_and_test_arguments() {
+        let command = CargoArgsBuilder::default()
+            .toolchain("nightly")
+            .subcommand("miri")
+            .subcommand_arg("test")
+            .manifest_path(PathBuf::from("Cargo.toml"))
+            .arg("--lib")
+            .features(&["feature-a".into(), "feature-b".into()])
+            .arg("--")
+            .arg("test_filter")
+            .arg("--test-threads=1")
+            .build();
+
+        assert_eq!(
+            command,
+            [
+                "+nightly",
+                "miri",
+                "test",
+                "--manifest-path",
+                "Cargo.toml",
+                "--features=feature-a,feature-b",
+                "--lib",
+                "--",
+                "test_filter",
+                "--test-threads=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn single_word_subcommands_keep_existing_option_order() {
+        assert_eq!(
+            CargoArgsBuilder::default().subcommand("test").build(),
+            ["test"]
+        );
+        assert_eq!(
+            CargoArgsBuilder::default()
+                .subcommand("test")
+                .arg("--lib")
+                .features(&["feature-a".into()])
+                .arg("--")
+                .arg("test_filter")
+                .build(),
+            ["test", "--features=feature-a", "--lib", "--", "test_filter"]
+        );
+    }
+
+    #[test]
+    fn setting_subcommand_replaces_all_previous_words() {
+        assert_eq!(
+            CargoArgsBuilder::default()
+                .subcommand("miri")
+                .subcommand_arg("test")
+                .subcommand("check")
+                .build(),
+            ["check"]
+        );
+    }
+
+    #[test]
+    fn multi_word_subcommands_are_not_batched() {
+        let mut batcher = CargoCommandBatcher::new();
+        batcher.push(CargoArgsBuilder::default().subcommand("check"));
+        batcher.push(
+            CargoArgsBuilder::default()
+                .subcommand("check")
+                .subcommand_arg("custom"),
+        );
+
+        let commands = batcher.build_for_cargo_batch();
+        assert_eq!(commands.len(), 2);
+        assert!(commands.iter().any(|c| c.command == ["check", "custom"]));
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.command == ["batch", "---", "check"])
+        );
+    }
+
+    #[test]
     fn test_format_dependency_version() {
         // (previous requirement, new version, expected rewrite)
         //
@@ -932,6 +1081,47 @@ mod tests {
                 "previous={previous}, new={new}"
             );
         }
+    }
+
+    #[test]
+    fn repo_dependency_requirements_excludes_dev_dependencies() {
+        // A dev-dependency (esp-radio -> esp-rtos in reality) must not be
+        // reported as a release dependency; normal and build dependencies are.
+        let manifest = r#"
+            [package]
+            name = "esp-radio"
+            version = "1.0.0"
+
+            [dependencies]
+            esp-hal = { version = "1.2.0", path = "../esp-hal" }
+
+            [build-dependencies]
+            esp-config = { version = "0.8.0", path = "../esp-config" }
+
+            [dev-dependencies]
+            esp-rtos = { version = "0.3.0", path = "../esp-rtos" }
+        "#;
+
+        let mut toml =
+            CargoToml::from_str(&std::path::PathBuf::new(), Package::EspRadio, manifest).unwrap();
+        let deps = toml
+            .repo_dependency_requirements()
+            .into_iter()
+            .map(|(pkg, _)| pkg)
+            .collect::<Vec<_>>();
+
+        assert!(
+            deps.contains(&Package::EspHal),
+            "normal dep missing: {deps:?}"
+        );
+        assert!(
+            deps.contains(&Package::EspConfig),
+            "build dep missing: {deps:?}"
+        );
+        assert!(
+            !deps.contains(&Package::EspRtos),
+            "dev dep should be excluded: {deps:?}"
+        );
     }
 
     #[test]

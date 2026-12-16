@@ -2,7 +2,8 @@ system_clocks = { clock_tree = [
     { name = "XTAL_CLK",    type = "source",                     values = "40",                         output = "VALUE * 1_000_000", always_on = true },
     { name = "PLL_CLK",     type = "derived", from = "XTAL_CLK", values = "320, 480",                   output = "VALUE * 1_000_000" }, # TODO reject = "VALUE == 320_000_000 && CPU_PLL_DIV_OUT == 240_000_000"
     { name = "APLL_CLK",    type = "derived", from = "PLL_CLK",  values = "16_000_000 ..= 128_000_000", output = "VALUE" },
-    { name = "RC_FAST_CLK", type = "source",  output = "8_000_000" }, # this is supposed to be adjustable using RTC_CNTL_CK8M_DIV_SEL
+    { name = "PLL_F160M_CLK", type = "derived", from = "PLL_CLK", output = "160_000_000" },
+    { name = "RC_FAST_CLK", type = "source",  output = "8_000_000", adjustable = "4_000_000..=12_000_000" }, # this is supposed to be adjustable using RTC_CNTL_CK8M_DIV_SEL
 
     # Represents SEL0 = 1, 3
     { name = "CPU_PLL_DIV_IN", type = "mux", variants = [
@@ -49,7 +50,7 @@ system_clocks = { clock_tree = [
 
     # Low-speed clocks
     { name = "XTAL32K_CLK",     type = "source",  output = "32768", cfg = "use_xtal32k" },
-    { name = "RC_SLOW_CLK",     type = "source",  output = "90_000" },
+    { name = "RC_SLOW_CLK",     type = "source",  output = "90_000", adjustable = "45_000..=135_000" },
     { name = "RC_FAST_DIV_CLK", type = "generic", output = "RC_FAST_CLK / 256" },
     { name = "XTAL_DIV_CLK",    type = "generic", output = "XTAL_CLK / 4" }, # source: esp-idf SOC_RTC_FAST_CLK_SRC_XTAL_D4
 
@@ -77,6 +78,11 @@ system_clocks = { clock_tree = [
         { name = "XTAL32K_CLK",     outputs = "XTAL32K_CLK", cfg = "use_xtal32k" },
     ] },
 ], template_groups = [
+    { group = "TSENS", clocks = [
+        { name = "SCLK", type = "mux", variants = [
+            { name = "RC_FAST", outputs = "RC_FAST_CLK", default = true },
+        ] },
+    ] },
     { group = "TIMG", clocks = [
         { name = "FUNCTION_CLOCK", type = "mux", variants = [
             { name = "XTAL_CLK", outputs = "XTAL_CLK", default = true },
@@ -111,6 +117,12 @@ system_clocks = { clock_tree = [
             { name = "APB", outputs = "APB_CLK", default = true },
         ] },
     ] },
+    { group = "I2S", clocks = [
+        { name = "MCLK", type = "generic", wake_locking = true, output = "(sclk * div_a) / (div_num * div_a + div_b)", params = { sclk = [
+            { name = "PLL_F160M", outputs = "PLL_F160M_CLK", default = true },
+            { name = "APLL",      outputs = "APLL_CLK" },
+        ], div_num = "1 ..= 255", div_a = "1 ..= 63", div_b = "0 ..= 63" } },
+    ] },
 ] }
 
 peripheral_clocks = { templates = [
@@ -139,10 +151,15 @@ peripheral_clocks = { templates = [
     #{ name = "Adc2Arb" },
     { name = "Systimer", keep_enabled = true },
     { name = "ApbSarAdc", template_params = { peripheral = "apb_saradc" } },
+    { name = "Tsens", template_params = {
+        control = "crate::peripherals::SENS",
+        clk_en_register = "sar_tsens_ctrl2", clk_en_field = "tsens_clkgate_en",
+        rst_register = "sar_tsens_ctrl2", rst_field = "tsens_reset"
+    } },
     { name = "Spi3Dma" },
     #{ name = "Pwm3" },
     #{ name = "Pwm2" },
-    { name = "UartMem", keep_enabled = true }, # TODO: keep_enabled can be removed once esp-println needs explicit initialization
+    { name = "UartMem", keep_enabled = "keep_uart0_enabled" },
     { name = "UsbFs", template_params = { peripheral = "usb" } },
     { name = "Spi2Dma" },
     { name = "Mcpwm1", template_params = { peripheral = "pwm1" } },
@@ -164,7 +181,7 @@ peripheral_clocks = { templates = [
     { name = "Uart1" },
     { name = "I2s0" },
     { name = "Wdg" },
-    { name = "Uart0", template_params = { peripheral = "uart" }, keep_enabled = true },
+    { name = "Uart0", template_params = { peripheral = "uart" }, keep_enabled = "keep_uart0_enabled" },
     #{ name = "Spi01" },
     #{ name = "Timers" },
     

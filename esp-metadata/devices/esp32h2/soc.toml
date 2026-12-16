@@ -1,9 +1,6 @@
 # ESP32-H2 Device Metadata
 #
 # Empty [`device.driver`] tables imply `partial` support status.
-#
-# If you modify a driver support status, run `cargo update-metadata` to
-# update the table in the esp-hal README.
 
 [device]
 name   = "esp32h2"
@@ -17,6 +14,9 @@ trm    = "https://www.espressif.com/sites/default/files/documentation/esp32-h2_t
 page_size = 0x10000
 entry_num = 256
 
+[device.flash]
+support_status = { status = "partial", issue = 6757 }
+
 [device.rom]
 has_crc_le  = true
 has_crc_be  = true
@@ -28,22 +28,25 @@ cpu_csr_prv_mode = 0xC10
 cpu_mcause_mask = 0x1f
 
 has_swd_watchdog = true
+has_bus_clock_update = true
+has_apb_frequency_reduction = true
 
 memory_map = { ranges = [
     { name = "dram", start = 0x4080_0000, end = 0x4085_0000 },
-    { name = "dram2_uninit", start = 0x4083_EFD0, end = 0x4084_FEE0 },
     { name = "irom", start = 0x4200_0000, end = 0x4300_0000 },
     { name = "drom", start = 0x4200_0000, end = 0x4300_0000 },
 ] }
 
 peripherals = [
     { name = "AES", interrupts = { peri = "AES" } },
-    { name = "APB_SARADC" },
+    { name = "APB_SARADC", clock_group = "ADC" },
     { name = "ASSIST_DEBUG" },
+    { name = "CLINT", hidden = true },
     { name = "DMA" },
     { name = "DS" },
     { name = "ECC" },
     { name = "EFUSE", hidden = true },
+    { name = "EXTMEM", hidden = true },
     { name = "GPIO" },
     { name = "GPIO_SD", clock_group = "SDM" },
     { name = "HMAC" },
@@ -52,7 +55,7 @@ peripherals = [
     { name = "I2C_ANA_MST" },
     { name = "I2C0", interrupts = { peri = "I2C_EXT0" }, stable = true, clock_group = "I2C" },
     { name = "I2C1", interrupts = { peri = "I2C_EXT1" }, stable = true, clock_group = "I2C" },
-    { name = "I2S0", interrupts = { peri = "I2S0" } },
+    { name = "I2S0", interrupts = { peri = "I2S0" }, clock_group = "I2S" },
     { name = "IEEE802154", interrupts = { mac = "ZB_MAC" } },
     { name = "INTERRUPT_CORE0" },
     { name = "INTPRI" },
@@ -74,9 +77,10 @@ peripherals = [
     { name = "OTP_DEBUG" },
     { name = "PARL_IO", interrupts = { tx = "PARL_IO_TX", rx = "PARL_IO_RX" }, clock_group = "PARL_IO" },
     { name = "PAU" },
-    { name = "PCNT" },
+    { name = "PCNT", interrupts = { peri = "PCNT" }, clock_group = "PCNT" },
     { name = "PCR" },
     { name = "PLIC_MX" },
+    { name = "PLIC_UX", hidden = true },
     { name = "PMU" },
     { name = "RMT", clock_group = "RMT" },
     { name = "RNG", virtual = true }, # a) RNG is LP_PERI in truth. b) we need to offset the rng_data register at runtime for newer revisions.
@@ -102,6 +106,7 @@ peripherals = [
     { name = "BT", virtual = true, interrupts = { mac = "BT_MAC", lp_timer = "LP_BLE_TIMER" } },
     { name = "FLASH", virtual = true },
     { name = "GPIO_DEDICATED", virtual = true },
+    { name = "TSENS", virtual = true, clock_group = "TSENS" },
     { name = "FROM_CPU_INTR0", virtual = true },
     { name = "FROM_CPU_INTR1", virtual = true },
     { name = "FROM_CPU_INTR2", virtual = true },
@@ -112,13 +117,23 @@ peripherals = [
 # {include clocks.toml}
 
 [device.adc]
-support_status = "partial"
+support_status = { status = "partial", issue = 6747 }
+controller = "digital"
+channel_count = 5
+pcr_clock = true
+pcr_sar_clk_div = true
+line_calibration = true
+curve_calibration = true
+basic_calibration = true
+calibration_v1_scheme_supported = true
+channel_compensation = true
+sar_power_override = true
 instances = [
     { name = "adc1" },
 ]
 
 [device.aes]
-support_status = "partial"
+support_status = { status = "partial", issue = 6748 }
 has_split_text_registers = true
 endianness_configurable = false
 dma_mode = ["ECB", "CBC", "OFB", "CTR", "CFB8", "CFB128"]
@@ -128,7 +143,7 @@ key_length = { options = [
 ] }
 
 [device.assist_debug]
-support_status = "partial"
+support_status = { status = "partial", issue = 6749 }
 has_sp_monitor = true
 has_region_monitor = true
 
@@ -175,8 +190,8 @@ working_modes = [
     { id = 11, mode = "modular_division" }
 ]
 curves = [
-    { id = 0, curve = 192 },
-    { id = 1, curve = 256 }
+    { id = 0, curve = "p192" },
+    { id = 1, curve = "p256" }
 ]
 zero_extend_writes = true
 separate_jacobian_point_memory = true
@@ -184,16 +199,16 @@ has_memory_clock_gate = true
 supports_enhanced_security = true # only after revision 1.2
 
 [device.gpio]
-support_status = "supported"
+support_status = { status = "supported", issue = 6758 }
 # {include gpio.toml}
 
 [device.dedicated_gpio]
 version = "riscv_v1"
-support_status = "partial"
+support_status = { status = "partial", issue = 6753 }
 channels = [["CPU_GPIO_0", "CPU_GPIO_1", "CPU_GPIO_2", "CPU_GPIO_3", "CPU_GPIO_4", "CPU_GPIO_5", "CPU_GPIO_6", "CPU_GPIO_7"]]
 
 [device.i2c_master]
-support_status = "supported"
+support_status = { status = "supported", issue = 6760 }
 version = 4
 instances = [
     { name = "i2c0", sys_instance = "I2cExt0", scl = "I2CEXT0_SCL", sda = "I2CEXT0_SDA" },
@@ -214,13 +229,20 @@ bus_timeout_is_exponential = true
 has_pd_en = true
 
 [device.i2c_slave]
-support_status = { status = "not_supported", issue = 1909 }
+support_status = { status = "partial", issue = 6761 }
+instances = [
+    { name = "i2c0" },
+    { name = "i2c1" },
+]
 
 [device.interrupts]
 support_status = "partial"
 status_registers = 2
 software_interrupt_count = 4
 controller = { Riscv = { flavour = "plic", interrupts = 32, priority_levels = 15 } }
+# The PLIC priority threshold does not mask the machine software interrupt, so raising the run
+# level masks it in `mie` instead.
+context_switch_source = "clint"
 
 [device.rmt]
 support_status = "partial"
@@ -242,7 +264,7 @@ size_increment = 32
 memory_size_bytes = 384
 
 [device.sha]
-support_status = "partial"
+support_status = { status = "partial", issue = 6775 }
 algo = { sha1 = 0, sha224 = 1, sha256 = 2 }
 
 [device.sdm]
@@ -255,7 +277,7 @@ support_status = { status = "not_supported", issue = 5444 }
 [device.spi_master]
 version = 3
 fifo_size = 64
-support_status = "supported"
+support_status = { status = "supported", issue = 6776 }
 has_app_interrupts = true
 has_dma_segmented_transfer = true
 instances = [
@@ -269,7 +291,7 @@ instances = [
 ]
 
 [device.spi_slave]
-support_status = "partial"
+support_status = { status = "partial", issue = 1437 }
 instances = [
     {
         name = "spi2",
@@ -282,13 +304,14 @@ instances = [
 ]
 
 [device.timergroup]
-support_status = "partial"
+support_status = { status = "partial", issue = 6779 }
 instances = [{ name = "timg0" }, { name = "timg1" }]
 timg_has_divcnt_rst = true
 rc_fast_calibration = { divider = 32, min_rev = 2, tick_enable = true }
+wdt_has_conf_update = true
 
 [device.uart]
-support_status = "supported"
+support_status = { status = "supported", issue = 6782 }
 instances = [
     { name = "uart0", sys_instance = "Uart0", tx = "U0TXD", rx = "U0RXD", cts = "U0CTS", rts = "U0RTS" },
     { name = "uart1", sys_instance = "Uart1", tx = "U1TXD", rx = "U1RXD", cts = "U1CTS", rts = "U1RTS" },
@@ -299,7 +322,7 @@ peripheral_controls_mem_clk = true
 has_sclk_enable = true
 
 [device.uhci]
-support_status = "partial"
+support_status = { status = "partial", issue = 6783 }
 
 [device.ds]
 support_status = { status = "not_supported", issue = 884 }
@@ -310,12 +333,14 @@ trng_supported = true
 apb_cycle_wait_num = 16 # TODO
 
 [device.parl_io]
-support_status = "partial"
+support_status = { status = "partial", issue = 6770 }
 version = 2
+max_data_width = 8
 
 [device.sleep]
-support_status = "partial"
+support_status = { status = "partial", issue = 6743 }
 light_sleep = true
+idle_frequency_scaling = true
 deep_sleep = true
 # esp32h2 has no separate per-pin path: `pin_wakeup_version` stays unset because the per-pin
 # registers *are* the ext1 registers.
@@ -333,15 +358,23 @@ wakeup_sources = {
     LpCore = 11,
 }
 
+[device.sleep.retention]
+cpu_retention = "software"
+modem_retention = "regdma"
+regdma_list_count = 4
+cpu_retention_frame = "c6_h2"
+supports_top_power_down = true
+
 # Other drivers which are partially supported but have no other configuration:
 
 ## Crypto
 [device.hmac]
+support_status = { status = "partial", issue = 6759 }
 
 ## Interfaces
 [device.i2s]
+support_status = { status = "partial", issue = 6762 }
 version = 3
-default_clock_source = 1
 mclk_divider_bit_width = 9
 max_ws_width = 512
 clock_configured_by_pcr = true
@@ -363,28 +396,57 @@ instances = [
 ]
 
 [device.ledc]
+support_status = { status = "partial", issue = 6765 }
 version = 3
 channel_count = 6
 [device.mcpwm]
+support_status = { status = "partial", issue = 6768 }
 [device.pcnt]
+support_status = { status = "partial", issue = 6771 }
+instances = {
+    PCNT = {
+        sys_instance = "Pcnt",
+        interrupt = "PCNT",
+        units = [
+            { sig_ch0 = "PCNT0_SIG_CH0", sig_ch1 = "PCNT0_SIG_CH1", ctrl_ch0 = "PCNT0_CTRL_CH0", ctrl_ch1 = "PCNT0_CTRL_CH1" },
+            { sig_ch0 = "PCNT1_SIG_CH0", sig_ch1 = "PCNT1_SIG_CH1", ctrl_ch0 = "PCNT1_CTRL_CH0", ctrl_ch1 = "PCNT1_CTRL_CH1" },
+            { sig_ch0 = "PCNT2_SIG_CH0", sig_ch1 = "PCNT2_SIG_CH1", ctrl_ch0 = "PCNT2_CTRL_CH0", ctrl_ch1 = "PCNT2_CTRL_CH1" },
+            { sig_ch0 = "PCNT3_SIG_CH0", sig_ch1 = "PCNT3_SIG_CH1", ctrl_ch0 = "PCNT3_CTRL_CH0", ctrl_ch1 = "PCNT3_CTRL_CH1" },
+        ],
+    },
+}
 [device.twai]
+support_status = { status = "partial", issue = 6781 }
 [device.usb_serial_jtag]
+support_status = { status = "partial", issue = 6787 }
+phy_pads = ["USJ"]
 
 ## Miscellaneous
 [device.etm]
+support_status = { status = "partial", issue = 6756 }
 [device.io_mux]
+support_status = { status = "partial", issue = 6758 }
 [device.systimer]
+support_status = { status = "partial", issue = 6777 }
 [device.temp_sensor]
+support_status = { status = "partial", issue = 6778 }
+register_block = "apb_saradc"
+# A range change takes up to 1.2 ms to settle.
+min_stabilization_time_us = 1500
 [device.lp_timer]
 
 ## Radio
 [device.bt]
-support_status = "partial"
+support_status = { status = "partial", issue = 6750 }
 controller = "npl"
+requires_fast_cpu = true
 
 [device.ieee802154]
+support_status = { status = "partial", issue = 6763 }
+requires_fast_cpu = true
 
 [device.phy]
+hw_freq_hop = true
 
 [device.avc]
 support_status = "not_supported"

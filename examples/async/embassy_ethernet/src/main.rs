@@ -1,36 +1,42 @@
 //! Ethernet DHCP Example
 //!
-//! Demonstrates RMII Ethernet: initialises the Ethernet peripheral, waits for a DHCP-assigned IP
+//! Demonstrates Ethernet: initialises the Ethernet peripheral, waits for a DHCP-assigned IP
 //! address, then periodically issues an HTTP GET request to httpbin.org and prints the response
 //! body.
 //!
-//! The example is configured for ESP32-Ethernet-Kit v1.2 and ESP32-P4-Function EV Board.
+//! The example is configured for ESP32-Ethernet-Kit v1.2 (RMII), ESP32-P4-Function EV Board
+//! (RMII), and ESP32-S31-Function-Coreboard (RGMII, YT8531 PHY).
 //!
-//! The dev kits use an IP101GRI PHY, which is compatible with `GenericPhy`, but this example
-//! showcases a more efficient wrapper using embassy-time.
+//! The ESP32 and ESP32-P4 kits use an IP101GRI PHY, the ESP32-S31 a Motorcomm
+//! YT8531. Both are driven by `GenericPhy`, which polls the link from
+//! embassy-time through esp-hal's `embassy-time-05` feature.
 //!
 //! # Board pin mapping
 //!
-//! | Signal       | ESP32-Ethernet-Kit v1.2 | ESP32-P4-Function EV Board |
-//! |--------------|-------------------------|----------------------------|
-//! | REF_CLK (in) |                    0    |                       50   |
-//! | MDC          |                    23   |                       31   |
-//! | MDIO         |                    18   |                       52   |
-//! | RXD0         |                    25   |                       29   |
-//! | RXD1         |                    26   |                       30   |
-//! | RX_DV / CRS  |                    27   |                       28   |
-//! | TXD0         |                    19   |                       34   |
-//! | TXD1         |                    22   |                       35   |
-//! | TX_EN        |                    21   |                       49   |
-//! | PHY Reset    |                    5    |                       51   |
-//! | PHY address  |                    1    |                        1   |
+//! | Signal       | ESP32-Ethernet-Kit v1.2 | ESP32-P4-Function EV Board | ESP32-S31-Function-Coreboard |
+//! |--------------|-------------------------|----------------------------|------------------------------|
+//! | REF_CLK (in) |                    0    |                       50   |                          —   |
+//! | RX_CLK       |                    —    |                        —   |                         14   |
+//! | TX_CLK (out) |                    —    |                        —   |                         13   |
+//! | MDC          |                    23   |                       31   |                          5   |
+//! | MDIO         |                    18   |                       52   |                          6   |
+//! | RXD0         |                    25   |                       29   |                         19   |
+//! | RXD1         |                    26   |                       30   |                         18   |
+//! | RXD2         |                    —    |                        —   |                         17   |
+//! | RXD3         |                    —    |                        —   |                         16   |
+//! | RX_DV / CTL  |                    27   |                       28   |                         15   |
+//! | TXD0         |                    19   |                       34   |                          8   |
+//! | TXD1         |                    22   |                       35   |                          9   |
+//! | TXD2         |                    —    |                        —   |                         10   |
+//! | TXD3         |                    —    |                        —   |                         11   |
+//! | TX_EN / CTL  |                    21   |                       49   |                         12   |
+//! | PHY Reset    |                    5    |                       51   |                          7   |
+//! | PHY address  |                    1    |                        1   |                      auto    |
 
 //% CHIP_FILTER: ethernet_driver_supported
 
 #![no_std]
 #![no_main]
-
-use core::task::{Context, Poll};
 
 use embassy_executor::Spawner;
 use embassy_net::{
@@ -39,25 +45,24 @@ use embassy_net::{
     dns::DnsSocket,
     tcp::client::{TcpClient, TcpClientState},
 };
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Timer, with_timeout};
 use esp_alloc as _;
 use esp_backtrace as _;
+cfg_select! {
+    feature = "esp32s31" => {
+        use esp_hal::ethernet::RgmiiPinBundle;
+    }
+    _ => {
+        use esp_hal::ethernet::{RmiiPinBundle, clock::ExternalRefClock};
+    }
+}
 use esp_hal::{
     clock::CpuClock,
-    ethernet::{
-        Ethernet,
-        EthernetDmaStorage,
-        RmiiPinBundle,
-        clock::ExternalRefClock,
-        mac::{Duplex, LinkState, Speed},
-        phy::{MdioBus, Phy, PhyError, generic::GenericPhy},
-    },
+    ethernet::{Ethernet, EthernetDmaStorage, phy::generic::GenericPhy},
     gpio::{Level, Output, OutputConfig},
     rng::Rng,
     timer::timg::TimerGroup,
 };
-use esp_println::println;
-use futures_util::FutureExt;
 use reqwless::{
     client::HttpClient,
     request::{Method, RequestBuilder},
@@ -77,72 +82,18 @@ static STACK_RESOURCES: StaticCell<StackResources<3>> = StaticCell::new();
 static TCP_CLIENT_STATE: ConstStaticCell<TcpClientState<1, 1500, 1500>> =
     ConstStaticCell::new(TcpClientState::new());
 
-type EthDriver = Ethernet<'static, esp_hal::Async, ExamplePhy>;
-
-/// A custom PHY implementation that wraps [`GenericPhy`], and uses embassy-time
-/// to implement polling instead of the busy looping done by GenericPhy.
-struct ExamplePhy {
-    phy: GenericPhy,
-    timer: Timer,
-    cached_link_state: LinkState,
-}
-
-impl ExamplePhy {
-    fn new_auto() -> Self {
-        Self {
-            phy: GenericPhy::new_auto(),
-            timer: Timer::after_ticks(0),
-            cached_link_state: LinkState {
-                up: false,
-                speed: Speed::_100M,
-                duplex: Duplex::Full,
-            },
-        }
-    }
-}
-
-impl Phy for ExamplePhy {
-    fn address(&self) -> u8 {
-        self.phy.address()
-    }
-
-    fn init<M: MdioBus>(&mut self, mdio: &mut M) -> Result<(), PhyError> {
-        self.phy.init(mdio)
-    }
-
-    fn poll_link<M: MdioBus>(&mut self, mdio: &mut M, cx: Option<&mut Context<'_>>) -> LinkState {
-        if let Some(cx) = cx {
-            if matches!(self.timer.poll_unpin(cx), Poll::Pending) {
-                return self.cached_link_state;
-            }
-
-            // Timer done, re-arm it
-            self.timer = Timer::after(Duration::from_millis(500));
-
-            // Ensure the next wakeup is scheduled
-            let _ = self.timer.poll_unpin(cx);
-        }
-
-        // Poll the PHY for link state. Do not pass `cx`, we're handling the scheduling.
-        self.cached_link_state = self.phy.poll_link(mdio, None);
-
-        // Uncomment to observe how often the link state is polled
-        // println!("Polled link state: {:?}", self.cached_link_state);
-
-        self.cached_link_state
-    }
-}
+type EthDriver = Ethernet<'static, esp_hal::Async, GenericPhy>;
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
-    esp_println::logger::init_logger_from_env();
-
     esp_alloc::heap_allocator!(size: 72 * 1024);
 
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
 
+    esp_log::init_uart!(peripherals);
+
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+    esp_rtos::start(timg0.timer0);
 
     // ── PHY reset ─────────────────────────────────────────────────────────────
     // Assert reset for at least 100 ms, then release and wait ≥ 300 ms for the PHY to stabilise.
@@ -151,6 +102,9 @@ async fn main(spawner: Spawner) {
 
     #[cfg(feature = "esp32p4")]
     let mut phy_reset = Output::new(peripherals.GPIO51, Level::Low, OutputConfig::default());
+
+    #[cfg(feature = "esp32s31")]
+    let mut phy_reset = Output::new(peripherals.GPIO7, Level::Low, OutputConfig::default());
 
     Timer::after(Duration::from_millis(100)).await;
     phy_reset.set_high();
@@ -163,7 +117,7 @@ async fn main(spawner: Spawner) {
         peripherals.ETH,
         STORAGE.take(),
         MAC_ADDR,
-        ExamplePhy::new_auto(),
+        GenericPhy::new_auto(),
         RmiiPinBundle {
             clock: ExternalRefClock::new(peripherals.GPIO0), // REF_CLK from IP101GRI REFCLKO
             rxd0: peripherals.GPIO25,
@@ -184,7 +138,7 @@ async fn main(spawner: Spawner) {
         peripherals.ETH,
         STORAGE.take(),
         MAC_ADDR,
-        ExamplePhy::new_auto(),
+        GenericPhy::new_auto(),
         RmiiPinBundle {
             clock: ExternalRefClock::new(peripherals.GPIO50), // REF_CLK from IP101GRI REFCLKO
             rxd0: peripherals.GPIO29,
@@ -195,6 +149,32 @@ async fn main(spawner: Spawner) {
             tx_en: peripherals.GPIO49,
             mdc: peripherals.GPIO31,
             mdio: peripherals.GPIO52,
+        },
+    )
+    .expect("Ethernet init failed")
+    .into_async();
+
+    #[cfg(feature = "esp32s31")]
+    let eth: EthDriver = Ethernet::new(
+        peripherals.ETH,
+        STORAGE.take(),
+        MAC_ADDR,
+        GenericPhy::new_auto(),
+        RgmiiPinBundle {
+            rx_clk: peripherals.GPIO14,
+            tx_clk: peripherals.GPIO13,
+            rx_ctl: peripherals.GPIO15,
+            tx_ctl: peripherals.GPIO12,
+            rxd0: peripherals.GPIO19,
+            rxd1: peripherals.GPIO18,
+            rxd2: peripherals.GPIO17,
+            rxd3: peripherals.GPIO16,
+            txd0: peripherals.GPIO8,
+            txd1: peripherals.GPIO9,
+            txd2: peripherals.GPIO10,
+            txd3: peripherals.GPIO11,
+            mdc: peripherals.GPIO5,
+            mdio: peripherals.GPIO6,
         },
     )
     .expect("Ethernet init failed")
@@ -216,14 +196,15 @@ async fn main(spawner: Spawner) {
 
     spawner.spawn(net_task(runner).unwrap());
 
-    // ── Wait for DHCP ─────────────────────────────────────────────────────────
+    // `wait_config_up` is DHCP, not PHY link, so wait for the link first.
+    stack.wait_link_up().await;
 
-    println!("Waiting for DHCP lease…");
+    log::info!("Waiting for DHCP lease…");
     stack.wait_config_up().await;
 
     if let Some(cfg) = stack.config_v4() {
-        println!("IP:      {}", cfg.address);
-        println!("Gateway: {:?}", cfg.gateway);
+        log::info!("IP:      {}", cfg.address);
+        log::info!("Gateway: {:?}", cfg.gateway);
     }
 
     // ── Have fun ───────────────────────────────────────────────────────
@@ -232,28 +213,35 @@ async fn main(spawner: Spawner) {
     let dns_client = DnsSocket::new(stack);
 
     loop {
+        stack.wait_link_up().await;
+        stack.wait_config_up().await;
+
         Timer::after(Duration::from_millis(1000)).await;
 
-        let mut client = HttpClient::new(&tcp_client, &dns_client);
-        let mut rx_buf = [0u8; 4096];
+        let result = with_timeout(Duration::from_secs(10), async {
+            let mut client = HttpClient::new(&tcp_client, &dns_client);
+            let mut rx_buf = [0u8; 4096];
 
-        let builder = client
-            .request(Method::GET, "http://httpbin.org/get?hello=Hello+esp-hal")
-            .await
-            .unwrap();
+            let mut builder = client
+                .request(Method::GET, "http://httpbin.org/get?hello=Hello+esp-hal")
+                .await?
+                .headers(&[("Host", "httpbin.org"), ("Connection", "close")]);
 
-        let mut builder = builder.headers(&[("Host", "httpbin.org"), ("Connection", "close")]);
-
-        let response = builder.send(&mut rx_buf).await.unwrap();
-
-        match response.body().read_to_end().await {
-            Ok(data) => {
-                if let Ok(st) = core::str::from_utf8(data) {
-                    println!("Body: {}", st);
-                }
+            let response = builder.send(&mut rx_buf).await?;
+            let data = response.body().read_to_end().await?;
+            if let Ok(st) = core::str::from_utf8(data) {
+                log::info!("Body: {}", st);
             }
-            Err(e) => println!("Body error: {:?}", e),
+            Ok::<_, reqwless::Error>(())
+        })
+        .await;
+
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::info!("HTTP error: {:?}", e),
+            Err(_) => log::info!("HTTP request timed out"),
         }
+
         Timer::after(Duration::from_millis(3000)).await;
     }
 }

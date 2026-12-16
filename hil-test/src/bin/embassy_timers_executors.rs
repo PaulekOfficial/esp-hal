@@ -91,14 +91,16 @@ mod timers_executors {
     }
 
     fn set_up_embassy_with_timg0(peripherals: Peripherals) {
+        hil_test::init_logger!(peripherals);
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
     }
 
     #[cfg(not(feature = "esp32"))]
     fn set_up_embassy_with_systimer(peripherals: Peripherals) {
+        hil_test::init_logger!(peripherals);
         let systimer = SystemTimer::new(peripherals.SYSTIMER);
-        esp_rtos::start(systimer.alarm0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(systimer.alarm0);
     }
 
     #[init]
@@ -123,6 +125,7 @@ mod timers_executors {
 
     #[test]
     fn test_periodic_timg(peripherals: Peripherals) {
+        hil_test::init_logger!(peripherals);
         let timg0 = TimerGroup::new(peripherals.TIMG0);
 
         run_test_periodic_timer(timg0.timer0);
@@ -131,6 +134,7 @@ mod timers_executors {
     #[test]
     #[cfg(not(feature = "esp32"))]
     fn test_periodic_systimer(peripherals: Peripherals) {
+        hil_test::init_logger!(peripherals);
         let systimer = SystemTimer::new(peripherals.SYSTIMER);
 
         run_test_periodic_timer(systimer.alarm0);
@@ -138,6 +142,7 @@ mod timers_executors {
 
     #[test]
     fn test_periodic_oneshot_timg(peripherals: Peripherals) {
+        hil_test::init_logger!(peripherals);
         let mut timg0 = TimerGroup::new(peripherals.TIMG0);
         run_test_periodic_timer(timg0.timer0.reborrow());
         run_test_oneshot_timer(timg0.timer0.reborrow());
@@ -146,6 +151,7 @@ mod timers_executors {
     #[test]
     #[cfg(not(feature = "esp32"))]
     fn test_periodic_oneshot_systimer(peripherals: Peripherals) {
+        hil_test::init_logger!(peripherals);
         let mut systimer = SystemTimer::new(peripherals.SYSTIMER);
         run_test_periodic_timer(systimer.alarm0.reborrow());
         run_test_oneshot_timer(systimer.alarm0.reborrow());
@@ -169,8 +175,9 @@ mod timers_executors {
     /// Test that the ticker works in tasks ran by the interrupt executors.
     #[test]
     async fn test_interrupt_executor(peripherals: Peripherals) {
+        hil_test::init_logger!(peripherals);
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let executor = mk_static!(
             InterruptExecutor<2>,
@@ -261,7 +268,7 @@ mod interrupt_executor {
     use esp_hal::{interrupt::Priority, peripherals::FROM_CPU_INTR2, timer::timg::TimerGroup};
     #[cfg(multi_core)]
     use esp_hal::{
-        peripherals::{CPU_CTRL, FROM_CPU_INTR1},
+        peripherals::CPU_CTRL,
         system::{Cpu, CpuControl, Stack},
     };
     use esp_rtos::embassy::{Callbacks, Executor, InterruptExecutor};
@@ -304,16 +311,14 @@ mod interrupt_executor {
             response.wait().await;
         }
 
-        unsafe {
-            // Park the second core, we don't need it anymore
-            CpuControl::new(CPU_CTRL::steal()).park_core(Cpu::AppCpu);
-        }
+        // Park the second core, we don't need it anymore
+        CpuControl::new(unsafe { CPU_CTRL::steal() })
+            .park_core(Cpu::AppCpu)
+            .keep_parked();
         embedded_test::export::check_outcome(());
     }
 
     struct Context {
-        #[cfg(multi_core)]
-        sw_int1: FROM_CPU_INTR1<'static>,
         sw_int2: FROM_CPU_INTR2<'static>,
         #[cfg(multi_core)]
         cpu_control: CPU_CTRL<'static>,
@@ -322,13 +327,12 @@ mod interrupt_executor {
     #[init]
     fn init() -> Context {
         let peripherals = esp_hal::init(esp_hal::Config::default());
+        hil_test::init_logger!(peripherals);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         Context {
-            #[cfg(multi_core)]
-            sw_int1: peripherals.FROM_CPU_INTR1,
             sw_int2: peripherals.FROM_CPU_INTR2,
             #[cfg(multi_core)]
             cpu_control: peripherals.CPU_CTRL,
@@ -387,7 +391,7 @@ mod interrupt_executor {
         let response = &*mk_static!(Signal<CriticalSectionRawMutex, ()>, Signal::new());
         let signal = &*mk_static!(Signal<CriticalSectionRawMutex, ()>, Signal::new());
 
-        esp_rtos::start_second_core(ctx.cpu_control, ctx.sw_int1, app_core_stack, || {
+        esp_rtos::start_second_core(ctx.cpu_control, app_core_stack, || {
             let interrupt_executor =
                 mk_static!(InterruptExecutor<2>, InterruptExecutor::new(ctx.sw_int2));
 
@@ -409,7 +413,7 @@ mod interrupt_executor {
         let signal = mk_static!(Signal<CriticalSectionRawMutex, ()>, Signal::new());
         let response = mk_static!(Signal<CriticalSectionRawMutex, ()>, Signal::new());
 
-        esp_rtos::start_second_core(ctx.cpu_control, ctx.sw_int1, app_core_stack, || {
+        esp_rtos::start_second_core(ctx.cpu_control, app_core_stack, || {
             let executor = mk_static!(Executor, Executor::new());
             executor.run(|spawner| {
                 spawner.spawn(responder_task(signal, response).unwrap());
@@ -496,18 +500,18 @@ mod interrupt_spi_dma {
     #[test]
     async fn dma_does_not_lock_up_when_used_in_different_executors() {
         let peripherals = esp_hal::init(esp_hal::Config::default());
+        hil_test::init_logger!(peripherals);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
-        let (dma_channel1, dma_channel2) =
-            cfg_select! {
-                spi_master_dma_engine = "SPI_DMA" => (peripherals.DMA_SPI2, peripherals.DMA_SPI3),
-                spi_master_dma_engine = "AXI_GDMA" => {
-                    (peripherals.DMA_AXI_CH0, peripherals.DMA_AXI_CH1)
-                }
-                _ => (peripherals.DMA_CH0, peripherals.DMA_CH1),
-            };
+        let (dma_channel1, dma_channel2) = cfg_select! {
+            spi_master_dma_engine = "SPI_DMA" => (peripherals.DMA_SPI2, peripherals.DMA_SPI3),
+            spi_master_dma_engine = "AXI_GDMA" => {
+                (peripherals.DMA_AXI_CH0, peripherals.DMA_AXI_CH1)
+            }
+            _ => (peripherals.DMA_CH0, peripherals.DMA_CH1),
+        };
 
         let dma_rx_buf = dma_rx_buffer!(1024).unwrap();
         let dma_tx_buf = dma_tx_buffer!(1024).unwrap();
@@ -549,8 +553,8 @@ mod interrupt_spi_dma {
         .unwrap();
 
         let interrupt_executor = mk_static!(
-            InterruptExecutor<1>,
-            InterruptExecutor::new(peripherals.FROM_CPU_INTR1)
+            InterruptExecutor<2>,
+            InterruptExecutor::new(peripherals.FROM_CPU_INTR2)
         );
 
         let spawner = interrupt_executor.start(Priority::Priority3);
@@ -617,12 +621,16 @@ mod interrupt_spi_dma {
             let dma_rx_buf = dma_rx_buffer!(3200).unwrap();
             let dma_tx_buf = dma_tx_buffer!(3200).unwrap();
 
-            let mut spi = Spi::new(
-                peripherals.spi,
-                Config::default()
+            let mut spi = Spi::new(peripherals.spi, {
+                let config = Config::default()
                     .with_frequency(Rate::from_khz(100))
-                    .with_mode(Mode::_0),
-            )
+                    .with_mode(Mode::_0);
+
+                #[cfg(soc_clock_node_spi_function_clock_is_configurable)]
+                let config = config.with_clock_source(esp_hal::spi::master::ClockSource::Xtal);
+
+                config
+            })
             .unwrap()
             .with_dma(peripherals.dma_channel)
             .with_buffers(dma_rx_buf, dma_tx_buf)
@@ -639,9 +647,10 @@ mod interrupt_spi_dma {
         }
 
         let peripherals = esp_hal::init(esp_hal::Config::default());
+        hil_test::init_logger!(peripherals);
 
         let timg0 = TimerGroup::new(peripherals.TIMG0);
-        esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+        esp_rtos::start(timg0.timer0);
 
         let dma_channel = cfg_select! {
             spi_master_dma_engine = "SPI_DMA" => peripherals.DMA_SPI2,
@@ -658,23 +667,18 @@ mod interrupt_spi_dma {
 
         let app_core_stack = mk_static!(Stack<8192>, Stack::new());
 
-        esp_rtos::start_second_core(
-            peripherals.CPU_CTRL,
-            peripherals.FROM_CPU_INTR1,
-            app_core_stack,
-            || {
-                use esp_hal::interrupt::Priority;
-                let software_interrupt = peripherals.FROM_CPU_INTR2;
-                let hp_executor = mk_static!(
-                    InterruptExecutor<2>,
-                    InterruptExecutor::new(software_interrupt)
-                );
-                let high_pri_spawner = hp_executor.start(Priority::Priority2);
+        esp_rtos::start_second_core(peripherals.CPU_CTRL, app_core_stack, || {
+            use esp_hal::interrupt::Priority;
+            let software_interrupt = peripherals.FROM_CPU_INTR2;
+            let hp_executor = mk_static!(
+                InterruptExecutor<2>,
+                InterruptExecutor::new(software_interrupt)
+            );
+            let high_pri_spawner = hp_executor.start(Priority::Priority2);
 
-                // spi runs as high priority task
-                high_pri_spawner.spawn(run_spi(spi_peripherals, transfer_finished).unwrap());
-            },
-        );
+            // spi runs as high priority task
+            high_pri_spawner.spawn(run_spi(spi_peripherals, transfer_finished).unwrap());
+        });
 
         // Wait for a few SPI transfers to happen
         for _ in 0..5 {
@@ -685,9 +689,9 @@ mod interrupt_spi_dma {
         STOP_INTERRUPT_TASK.store(true, portable_atomic::Ordering::Relaxed);
         while INTERRUPT_TASK_WORKING.load(portable_atomic::Ordering::Relaxed) {}
 
-        unsafe {
-            // Park the second core, we don't need it anymore
-            CpuControl::new(CPU_CTRL::steal()).park_core(Cpu::AppCpu);
-        }
+        // Park the second core, we don't need it anymore
+        CpuControl::new(unsafe { CPU_CTRL::steal() })
+            .park_core(Cpu::AppCpu)
+            .keep_parked();
     }
 }
